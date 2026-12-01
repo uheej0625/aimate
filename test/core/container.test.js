@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert";
+import { readFile } from "node:fs/promises";
 import { createCharacterConfigManager } from "../../src/config/index.js";
 import { createContainer } from "../../src/core/container.js";
 import { AppEvents } from "../../src/core/EventBus.js";
@@ -8,6 +9,28 @@ import { createHost } from "../../src/core/host.js";
 import { createDiscordConnection } from "../../src/platforms/discord/createDiscordApplication.js";
 import { DiscordPolicyService } from "../../src/platforms/discord/policy/DiscordPolicyService.js";
 import { DiscordLogService } from "../../src/platforms/discord/logging/DiscordLogService.js";
+import { CharacterContextBuilder } from "../../src/character/CharacterContextBuilder.js";
+import { ConversationDecider } from "../../src/ai/ConversationDecider.js";
+
+// Runtime composition tests must not require a developer's private character files.
+// Character configuration validation is covered by test/character/config.test.js.
+test.beforeEach((t) => {
+  t.mock.method(CharacterContextBuilder.prototype, "loadConfig", async () => ({
+    timezone: "Asia/Seoul",
+  }));
+  t.mock.method(ConversationDecider.prototype, "loadPrompt", async function () {
+    this.prompt = JSON.parse(
+      await readFile(
+        new URL(
+          "../fixtures/prompts/minimal/decision/prompt.json",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+    return this.prompt;
+  });
+});
 
 test("createContainer exposes only application entrypoint dependencies", async (t) => {
   const configManager = createCharacterConfigManager({

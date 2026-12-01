@@ -1,6 +1,11 @@
 import { prisma } from "../database/client.js";
 import { getRequiredCharacterId } from "../character/config.js";
 
+// All character repositories share one SQLite client. Serialize message writes
+// before entering interactive transactions so competing writers do not hold
+// engine connections while waiting for SQLite's single-writer lock.
+let messageWriteTail = Promise.resolve();
+
 /**
  * Repository for Message database operations.
  */
@@ -13,7 +18,9 @@ export class MessageRepository {
   }
 
   async transaction(callback) {
-    return await prisma.$transaction(callback);
+    const result = messageWriteTail.then(() => prisma.$transaction(callback));
+    messageWriteTail = result.catch(() => {});
+    return await result;
   }
 
   async findByPlatformIdInTransaction(tx, platform, platformId) {
