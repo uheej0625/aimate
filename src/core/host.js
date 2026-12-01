@@ -18,6 +18,7 @@ export function createHost({
   const characters = new Map();
   const failures = [];
   const recoveries = new Map();
+  const retainedOwners = [];
   let closing,
     startupWork,
     started = false;
@@ -29,7 +30,36 @@ export function createHost({
         { event: "host.cleanup.failed", err: error },
         "Cleanup failed",
       );
+      return error instanceof Error
+        ? error
+        : new Error("Cleanup failed", { cause: error });
     }
+  };
+  const beginRuntimeClose = (entry) => {
+    entry.closeRequested = true;
+    entry.stopping ??= entry.connections.map((connection) =>
+      attempt(() => connection.stopInput()),
+    );
+    entry.runtimeClosing ??= attempt(() => entry.app.close());
+  };
+  const cleanupUnregistered = async (resources, app, releaseOwnership) => {
+    const errors = [
+      await attempt(() => app?.close()),
+      ...(await Promise.all(
+        (resources?.connections ?? []).map((connection) =>
+          attempt(() => connection.close()),
+        ),
+      )),
+      await attempt(() => resources?.configManager.close()),
+    ].filter(Boolean);
+    if (errors.length) {
+      retainedOwners.push(releaseOwnership);
+      throw new AggregateError(
+        errors,
+        "Startup cleanup incomplete; ownership retained.",
+      );
+    }
+    await releaseOwnership?.();
   };
   const host = {
     characters,
@@ -41,8 +71,15 @@ export function createHost({
       started = true;
       startupWork = start();
       return startupWork.catch(async (error) => {
-        await host.close();
-        throw error;
+        try {
+          await host.close();
+        } catch (cleanupError) {
+          logger.error(
+            { event: "host.start.cleanup.failed", err: cleanupError },
+            "Startup cleanup incomplete; ownership retained",
+          );
+        }
+        throw failures[0]?.error ?? error;
       });
     },
     async closeConnection(characterId, platform) {
@@ -59,20 +96,27 @@ export function createHost({
       const entry = characters.get(characterId);
       if (!entry) return;
       entry.closing ??= (async () => {
-        // Input gates and timers stop synchronously; no network work before abort.
-        const stopped = entry.connections.map((connection) =>
-          attempt(() => connection.stopInput()),
-        );
-        entry.runtimeClosing ??= attempt(() => entry.app.close());
-        await entry.runtimeClosing;
-        await Promise.all(stopped);
-        await Promise.all(
-          entry.connections.map((connection) =>
-            attempt(() => connection.close()),
-          ),
-        );
-        await attempt(() => entry.configManager.close());
-        await attempt(() => entry.releaseOwnership());
+        beginRuntimeClose(entry);
+        // An individual character can close while its prepare/recovery/activate
+        // call is still running. None of those writers may outlive its lease.
+        await entry.preparing?.catch(() => {});
+        await entry.activating?.catch(() => {});
+        const errors = [
+          await entry.runtimeClosing,
+          ...(await Promise.all(entry.stopping)),
+          ...(await Promise.all(
+            entry.connections.map((connection) =>
+              attempt(() => connection.close()),
+            ),
+          )),
+          await attempt(() => entry.configManager.close()),
+        ].filter(Boolean);
+        if (errors.length)
+          throw new AggregateError(
+            errors,
+            "Character cleanup incomplete; ownership retained.",
+          );
+        await entry.releaseOwnership();
         characters.delete(characterId);
       })();
       return entry.closing;
@@ -81,16 +125,19 @@ export function createHost({
       if (closing) return closing;
       // Gate input immediately, but retain DB/ownership until startup has settled.
       for (const entry of characters.values()) {
-        for (const connection of entry.connections)
-          void attempt(() => connection.stopInput());
-        // close() synchronously aborts the runtime before its first await.
-        entry.runtimeClosing ??= attempt(() => entry.app.close());
+        beginRuntimeClose(entry);
       }
       closing = (async () => {
         await startupWork?.catch(() => {});
-        await Promise.all(
+        const results = await Promise.allSettled(
           [...characters.keys()].map((id) => host.closeCharacter(id)),
         );
+        const errors = results.filter((result) => result.status === "rejected");
+        if (errors.length || retainedOwners.length)
+          throw new AggregateError(
+            errors.map((result) => result.reason),
+            "Shutdown incomplete; database and ownership retained until process exit.",
+          );
         await disconnectDatabase?.();
       })();
       return closing;
@@ -112,10 +159,8 @@ export function createHost({
         }
         resources = await createCharacter(definition);
         if (closing) {
-          for (const connection of resources.connections)
-            await attempt(() => connection.close());
-          await attempt(() => resources.configManager.close());
-          await releaseOwnership();
+          await cleanupUnregistered(resources, app, releaseOwnership);
+          releaseOwnership = null;
           break;
         }
         const { configManager, connections } = resources;
@@ -132,56 +177,63 @@ export function createHost({
           connections: byPlatform,
         });
         if (closing) {
-          await attempt(() => app.close());
-          for (const connection of connections)
-            await attempt(() => connection.close());
-          await attempt(() => configManager.close());
-          await releaseOwnership();
+          await cleanupUnregistered(resources, app, releaseOwnership);
+          releaseOwnership = null;
           break;
         }
         const entry = { ...resources, app, releaseOwnership };
         characters.set(definition.id, entry);
-        for (const connection of connections) {
-          if (closing) break;
-          try {
-            await withLogContext(
-              { characterId: definition.id, platform: connection.platform },
-              async () => {
-                await connection.attach(app);
-                await connection.prepare();
-              },
-            );
-          } catch (error) {
-            failures.push({
-              characterId: definition.id,
-              platform: connection.platform,
-              error,
-            });
-            await attempt(() => connection.close());
-            connection.state = "failed";
-            logger.error(
-              {
-                event: "connection.start.failed",
+        entry.preparing = (async () => {
+          for (const connection of connections) {
+            if (closing || entry.closeRequested) break;
+            try {
+              await withLogContext(
+                { characterId: definition.id, platform: connection.platform },
+                async () => {
+                  await connection.attach(app);
+                  if (closing || entry.closeRequested) return;
+                  await connection.prepare();
+                },
+              );
+            } catch (error) {
+              failures.push({
                 characterId: definition.id,
                 platform: connection.platform,
-                err: error,
-              },
-              "Connection disabled",
+                error,
+              });
+              await attempt(() => connection.close());
+              connection.state = "failed";
+              logger.error(
+                {
+                  event: "connection.start.failed",
+                  characterId: definition.id,
+                  platform: connection.platform,
+                  err: error,
+                },
+                "Connection disabled",
+              );
+            }
+          }
+          if (
+            !closing &&
+            !entry.closeRequested &&
+            connections.some((connection) => connection.state === "ready")
+          ) {
+            recoveries.set(
+              definition.id,
+              await recoverCharacter({
+                characterId: definition.id,
+                generationRepository: app.generationRepository,
+              }),
             );
           }
-        }
+        })();
+        await entry.preparing;
         if (
           !closing &&
-          connections.some((connection) => connection.state === "ready")
+          !entry.closeRequested &&
+          !connections.some((connection) => connection.state === "ready")
         ) {
-          recoveries.set(
-            definition.id,
-            await recoverCharacter({
-              characterId: definition.id,
-              generationRepository: app.generationRepository,
-            }),
-          );
-        } else if (!closing) {
           await host.closeCharacter(definition.id);
         }
       } catch (error) {
@@ -189,11 +241,8 @@ export function createHost({
         if (characters.has(definition.id)) {
           await host.closeCharacter(definition.id);
         } else {
-          await attempt(() => app?.close());
-          for (const connection of resources?.connections ?? [])
-            await attempt(() => connection.close());
-          await attempt(() => resources?.configManager.close());
-          await attempt(() => releaseOwnership?.());
+          if (releaseOwnership && !retainedOwners.includes(releaseOwnership))
+            await cleanupUnregistered(resources, app, releaseOwnership);
         }
         logger.error(
           {
@@ -208,27 +257,36 @@ export function createHost({
     if (closing) return host;
     let active = 0;
     for (const [characterId, entry] of characters) {
-      let characterActive = 0;
-      for (const connection of entry.connections) {
-        if (closing) break;
-        if (connection.state !== "ready") continue;
-        try {
-          await withLogContext(
-            { characterId, platform: connection.platform },
-            () => connection.activate(),
-          );
-          active++;
-          characterActive++;
-        } catch (error) {
-          failures.push({
-            characterId,
-            platform: connection.platform,
-            error,
-          });
-          await attempt(() => connection.close());
-          connection.state = "failed";
+      if (entry.closeRequested) continue;
+      entry.activating = (async () => {
+        let characterActive = 0;
+        for (const connection of entry.connections) {
+          if (closing || entry.closeRequested) break;
+          if (connection.state !== "ready") continue;
+          try {
+            await withLogContext(
+              { characterId, platform: connection.platform },
+              () => connection.activate(),
+            );
+            if (closing || entry.closeRequested) {
+              connection.stopInput();
+              continue;
+            }
+            active++;
+            characterActive++;
+          } catch (error) {
+            failures.push({
+              characterId,
+              platform: connection.platform,
+              error,
+            });
+            await attempt(() => connection.close());
+            connection.state = "failed";
+          }
         }
-      }
+        return characterActive;
+      })();
+      const characterActive = await entry.activating;
       if (!closing && !characterActive) await host.closeCharacter(characterId);
     }
     if (!active) {

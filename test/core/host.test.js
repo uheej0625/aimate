@@ -150,7 +150,8 @@ test("duplicate runtime IDs fail before any resources are built", async () => {
 });
 
 test("draining uncooperative work has a bounded deadline", async () => {
-  await drain([new Promise(() => {})], 5);
+  assert.equal(await drain([new Promise(() => {})], 5), false);
+  assert.equal(await drain([Promise.resolve()], 5), true);
 });
 
 test("shutdown starts every character's cancellation before waiting for slow work", async (t) => {
@@ -382,6 +383,103 @@ test("shutdown during recovery retains ownership/DB and never subsequently opens
     "released",
     "database",
   ]);
+});
+
+test("individual character close waits for recovery and prevents late activation", async (t) => {
+  let entered, finish;
+  const enteredRecovery = new Promise((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const { host, calls } = startupFixture(t, {
+    recoverCharacter: async () => {
+      entered();
+      await gate;
+      return { cancelled: 1 };
+    },
+  });
+  const starting = assert.rejects(
+    host.start(),
+    /No usable platform connections/,
+  );
+  await enteredRecovery;
+  const characterClosing = host.closeCharacter("startup-test");
+  await new Promise(setImmediate);
+  assert.equal(calls.includes("released"), false);
+  assert.equal(calls.includes("database"), false);
+  finish();
+  await Promise.all([starting, characterClosing]);
+  assert.equal(calls.includes("activate"), false);
+  assert.equal(calls.filter((call) => call === "released").length, 1);
+});
+
+test("individual character close holds ownership through an in-flight activation", async (t) => {
+  let entered, finish;
+  const enteredActivation = new Promise((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const { host, connection, calls } = startupFixture(t);
+  connection.activate = async () => {
+    entered();
+    await gate;
+    connection.state = "active";
+  };
+  const starting = assert.rejects(
+    host.start(),
+    /No usable platform connections/,
+  );
+  await enteredActivation;
+  const characterClosing = host.closeCharacter("startup-test");
+  await new Promise(setImmediate);
+  assert.equal(calls.includes("released"), false);
+  finish();
+  await Promise.all([starting, characterClosing]);
+  assert.equal(connection.state, "stopped");
+  assert.equal(calls.filter((call) => call === "released").length, 1);
+});
+
+test("cleanup errors retain ownership and leave the shared database connected", async () => {
+  let released = false,
+    disconnected = false;
+  const host = createHost({
+    definitions: [{ id: "cleanup-error" }],
+    acquireOwnership: async () => async () => {
+      released = true;
+    },
+    recoverCharacter: async () => ({ cancelled: 0 }),
+    createCharacter: async () => ({
+      configManager: { close() {} },
+      connections: [
+        {
+          platform: "test",
+          state: "idle",
+          attach() {},
+          prepare() {
+            this.state = "ready";
+          },
+          activate() {},
+          stopInput() {},
+          close() {
+            throw new Error("transport cleanup failed");
+          },
+        },
+      ],
+    }),
+    buildRuntime: async () => ({ close() {} }),
+    disconnectDatabase: async () => {
+      disconnected = true;
+    },
+  });
+  await host.start();
+  await assert.rejects(host.close(), /Shutdown incomplete/);
+  assert.equal(released, false);
+  assert.equal(disconnected, false);
+  assert.equal(host.characters.size, 1);
 });
 
 test("shutdown during runtime construction closes the late runtime before ownership release", async (t) => {

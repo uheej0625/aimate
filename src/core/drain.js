@@ -2,10 +2,10 @@
 export async function drain(work, timeoutMs = 5000) {
   let timer;
   try {
-    await Promise.race([
-      Promise.allSettled([...work]),
+    return await Promise.race([
+      Promise.allSettled([...work]).then(() => true),
       new Promise((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
+        timer = setTimeout(() => resolve(false), timeoutMs);
       }),
     ]);
   } finally {

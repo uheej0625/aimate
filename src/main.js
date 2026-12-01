@@ -62,10 +62,17 @@ export async function main({ cli = false } = {}) {
     await host.start();
     return host;
   } catch (error) {
-    if (host) await host.close();
-    else {
-      await configManager?.close();
-      await prisma.$disconnect();
+    try {
+      if (host) await host.close();
+      else {
+        await configManager?.close();
+        await prisma.$disconnect();
+      }
+    } catch (cleanupError) {
+      logger.error(
+        { event: "app.start.cleanup.failed", err: cleanupError },
+        "Startup cleanup incomplete; terminating with ownership retained",
+      );
     }
     const exitCode = error instanceof ConfigurationError ? 78 : 1;
     logger.fatal(

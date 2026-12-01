@@ -200,6 +200,8 @@ test("host, runtime and Discord connection abort before waiting for an in-flight
   });
   let app;
   const host = createHost({
+    acquireOwnership: async () => async () => {},
+    recoverCharacter: async () => ({ cancelled: 0, byStatus: {}, byType: {} }),
     definitions: [{ id }],
     createCharacter: async () => ({ configManager, connections: [connection] }),
     buildRuntime: async (options) => {
@@ -229,4 +231,70 @@ test("host, runtime and Discord connection abort before waiting for an in-flight
     await closing;
   }
   assert.deepEqual(calls, ["cancel", "transport", "database"]);
+});
+
+test("a real runtime drain timeout retains ownership and DB instead of allowing replacement writers", async (t) => {
+  const configManager = createCharacterConfigManager({
+    env: { VERTEX_PROJECT_ID: "test-project" },
+    watch: false,
+  });
+  t.after(() => configManager.close());
+  configManager.setInMemory("conversation.responseMode", "buffer");
+  const owned = new Set();
+  let app,
+    disconnected = false,
+    cancellations = 0;
+  const acquireOwnership = async ({ characterId }) => {
+    if (owned.has(characterId)) throw new Error("already owned");
+    owned.add(characterId);
+    return async () => {
+      owned.delete(characterId);
+    };
+  };
+  const characterId = configManager.get("character");
+  const host = createHost({
+    definitions: [{ id: characterId }],
+    acquireOwnership,
+    recoverCharacter: async () => ({ cancelled: 0 }),
+    createCharacter: async () => ({
+      configManager,
+      connections: [
+        {
+          platform: "cli",
+          state: "idle",
+          attach() {},
+          prepare() {
+            this.state = "ready";
+          },
+          activate() {},
+          stopInput() {},
+          close() {},
+        },
+      ],
+    }),
+    buildRuntime: async (options) => {
+      app = await createContainer({
+        ...options,
+        shutdownTimeoutMs: 5,
+        credentials: loadAiCredentials({ AI_GATEWAY_API_KEY: "test-key" }),
+      });
+      app.generationRepository.cancelInProgress = async () => {
+        cancellations++;
+      };
+      return app;
+    },
+    disconnectDatabase: async () => {
+      disconnected = true;
+    },
+  });
+  await host.start();
+  const signal = app.generationAbortRegistry.register("late-delivery", 1);
+  app.pendingWork.add(new Promise(() => {}));
+  const closing = host.close();
+  assert.equal(signal.aborted, true);
+  await assert.rejects(closing, /Shutdown incomplete/);
+  await assert.rejects(app.close(), { name: "ShutdownDrainTimeoutError" });
+  await assert.rejects(acquireOwnership({ characterId }), /already owned/);
+  assert.equal(disconnected, false);
+  assert.equal(cancellations, 0);
 });

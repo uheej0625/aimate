@@ -54,6 +54,7 @@ export async function createContainer({
   configManager,
   credentials = loadAiCredentials(),
   connections = new Map(),
+  shutdownTimeoutMs = 5000,
 }) {
   if (!configManager) {
     throw new Error("createContainer requires a configManager.");
@@ -274,12 +275,22 @@ export async function createContainer({
         chatFlow.closed = true;
         conversationBuffer.clearAll();
         generationAbortRegistry.abortAll();
-        await drain([
-          ...pendingWork,
-          ...chatFlow.tasks.keys(),
-          ...(conversationBuffer.tasks ?? []),
-          ...conversationSession.queues.values(),
-        ]);
+        const drained = await drain(
+          [
+            ...pendingWork,
+            ...chatFlow.tasks.keys(),
+            ...(conversationBuffer.tasks ?? []),
+            ...conversationSession.queues.values(),
+          ],
+          shutdownTimeoutMs,
+        );
+        if (!drained) {
+          const error = new Error(
+            "Runtime shutdown timed out with unfinished work.",
+          );
+          error.name = "ShutdownDrainTimeoutError";
+          throw error;
+        }
         await generationRepository.cancelInProgress();
         conversationSession.clearAll();
       })();
