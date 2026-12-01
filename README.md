@@ -13,4 +13,6 @@ Node.js ESM · Vercel AI SDK · discord.js · Prisma / SQLite
 
 캐릭터와 프롬프트는 Git에서 제외된 `content/`에 별도로 준비합니다. 실행 설정은 [config/default.yaml](config/default.yaml), 인증 값은 환경 변수에 둡니다.
 
+Discord 첨부 사진은 [이미지 이해](docs/이미지%20이해.md), 기동 시 미완료 작업 정리는 [재시작 복구](docs/재시작%20복구.md), 읽기 전용 통계 CLI는 [운영 지표](docs/운영%20지표.md)를 참고합니다. 선제 대화는 [사례 조사와 설계 제안](docs/research/선제%20대화%20사례와%20설계.md)으로 정리했습니다.
+
 전체 문서는 [개발 위키 홈](docs/홈.md)에서 확인할 수 있습니다. 옵시디언에서는 `docs/`를 보관함으로 열면 됩니다.
