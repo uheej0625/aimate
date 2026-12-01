@@ -1,3 +1,5 @@
+import { discordImageAttachments } from "./DiscordImageAttachments.js";
+
 /**
  * Converts persisted message records into model-ready history messages.
  */
@@ -16,6 +18,7 @@ export class HistoryMessageFormatter {
       authorPlatformId: message.author?.platformId ?? message.authorPlatformId,
       content: this.renderContentForAI(message, promptByGenerationId),
       createdAt: message.createdAt,
+      ...this.imageInputFields(message),
     };
   }
 
@@ -33,7 +36,12 @@ export class HistoryMessageFormatter {
   }
 
   renderContentForAI(message, promptByGenerationId = new Map()) {
-    const content = message.content || "";
+    const content = [
+      message.content || "",
+      discordImageAttachments(message).notice,
+    ]
+      .filter(Boolean)
+      .join("\n");
     const attachments = this.parseAttachments(message.attachmentsJson);
     const generatedImages = attachments.filter(
       (attachment) =>
@@ -65,5 +73,10 @@ export class HistoryMessageFormatter {
     } catch {
       return [];
     }
+  }
+
+  imageInputFields(message) {
+    const { images } = discordImageAttachments(message);
+    return images.length ? { imageInputs: images } : {};
   }
 }

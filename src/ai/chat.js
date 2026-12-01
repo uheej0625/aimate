@@ -7,6 +7,10 @@ import { composeDialectTools } from "./dialects.js";
 import { createLanguageModel } from "./models.js";
 import { loadAiCredentials } from "./credentials.js";
 import {
+  loadChatImages,
+  trustedDiscordAttachmentUrl,
+} from "./DiscordImageLoader.js";
+import {
   serializeMetadata,
   toRequestMetadata,
   toTextResultMetadata,
@@ -27,6 +31,7 @@ export async function generateChatReply({
   generatedImageTagPolicy = new GeneratedImageTagPolicy(),
   generateTextFn = generateText,
   createLanguageModelFn = createLanguageModel,
+  loadChatImagesFn = loadChatImages,
   abortSignal,
 }) {
   if (context.length === 0) {
@@ -43,7 +48,10 @@ export async function generateChatReply({
 
   const settings = getAiSettings(configManager, "chat");
   const model = createLanguageModelFn(configManager, "chat", credentials);
-  const messages = toModelMessages(context);
+  const imageContext = await loadChatImagesFn(context, { abortSignal });
+  abortSignal?.throwIfAborted();
+  const messages = toModelMessages(imageContext);
+  const hasImages = imageContext.some((message) => message.images?.length);
   const appTools = toolRegistry?.createToolSet(platform, toolContext) ?? {};
   const tools = composeDialectTools({ settings, appTools });
   const request = {
@@ -52,7 +60,7 @@ export async function generateChatReply({
     messages,
     tools: Object.keys(tools).length > 0 ? tools : undefined,
     stopWhen: isStepCount(configManager.get("tools.maxSteps") ?? 5),
-    include: { requestBody: true, responseBody: true },
+    include: { requestBody: !hasImages, responseBody: !hasImages },
     abortSignal,
     onStepEnd: (step) => {
       logger.debug(
@@ -72,7 +80,7 @@ export async function generateChatReply({
   const requestMetadata = toRequestMetadata({
     settings,
     system: request.instructions,
-    messages,
+    messages: imageRequestMetadata(imageContext),
     tools,
     appTools,
   });
@@ -153,6 +161,19 @@ export async function generateChatReply({
     : result.text;
   const parsed = responseParser.parse(responseText);
   const responseMetadata = toTextResultMetadata(result);
+  if (hasImages) {
+    // Providers may echo inline image bytes in raw request bodies on every step.
+    for (const metadata of [responseMetadata, ...responseMetadata.steps]) {
+      for (const field of ["request", "response"]) {
+        if (metadata[field]?.body !== undefined) {
+          metadata[field] = {
+            ...metadata[field],
+            body: "[image turn body omitted]",
+          };
+        }
+      }
+    }
+  }
   if (recoveredTextToolCall) {
     responseMetadata.recoveredTextToolCall = recoveredTextToolCall;
   }
@@ -173,9 +194,50 @@ export function summarizeUsage(usage) {
 }
 
 export function toModelMessages(context = []) {
+  return context.map((message) => {
+    const role = message.role === "assistant" ? "assistant" : "user";
+    const images =
+      role === "user"
+        ? (message.images ?? []).filter(
+            (image) => image.data instanceof Uint8Array,
+          )
+        : [];
+    return {
+      role,
+      content: images.length
+        ? [
+            { type: "text", text: message.content ?? "" },
+            // AI SDK 7's supported image input: FilePart with explicit image MIME.
+            ...images.map((image) => ({
+              type: "file",
+              mediaType: image.mediaType,
+              data: { type: "data", data: image.data },
+            })),
+          ]
+        : (message.content ?? ""),
+    };
+  });
+}
+
+function imageRequestMetadata(context) {
   return context.map((message) => ({
     role: message.role === "assistant" ? "assistant" : "user",
     content: message.content ?? "",
+    ...(message.imageInputs?.length
+      ? {
+          attachments: message.imageInputs.map((input) => ({
+            url: trustedDiscordAttachmentUrl(input?.url)?.href ?? null,
+            contentType:
+              typeof input?.contentType === "string"
+                ? input.contentType.slice(0, 128)
+                : null,
+          })),
+          loadedImages: (message.images ?? []).map((image) => ({
+            mediaType: image.mediaType,
+            byteLength: image.data.byteLength,
+          })),
+        }
+      : {}),
   }));
 }
 

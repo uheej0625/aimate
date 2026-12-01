@@ -180,11 +180,21 @@ export class SequenceBuilder {
         continue;
       } else if (step.type === "history") {
         for (const msg of selectHistory(step)) {
-          context.push(formatter.format(msg));
+          context.push({
+            ...formatter.format(msg),
+            ...(msg.imageInputs?.length
+              ? { imageInputs: msg.imageInputs }
+              : {}),
+          });
         }
       } else if (step.type === "pending") {
         for (const msg of pendingMessages) {
-          context.push(formatter.format(msg));
+          context.push({
+            ...formatter.format(msg),
+            ...(msg.imageInputs?.length
+              ? { imageInputs: msg.imageInputs }
+              : {}),
+          });
         }
       } else {
         throw new Error(`Unsupported prompt sequence step type: ${step.type}`);

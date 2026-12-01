@@ -83,6 +83,7 @@ export class HistoryService {
   render(event, imagePrompts, botId) {
     const body = this.historyMessageFormatter.renderContentForAI(
       {
+        platform: event.platform,
         content: event.snapshotContent,
         attachmentsJson: event.snapshotAttachmentsJson,
       },
@@ -127,6 +128,10 @@ export class HistoryService {
       content,
       sentAt: event.sentAt,
       observedAt: event.observedAt,
+      ...this.historyMessageFormatter.imageInputFields({
+        platform: event.platform,
+        attachmentsJson: event.snapshotAttachmentsJson,
+      }),
     };
   }
 }
