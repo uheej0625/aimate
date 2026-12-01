@@ -189,6 +189,77 @@ export class GenerationRepository {
   }
 
   /**
+   * Cancel interrupted work without replaying output or acknowledging its input.
+   * Caller MUST hold exclusive startup ownership for this DB and character.
+   * Batches bound transaction size; committed batches remain safe on retry.
+   */
+  async recoverInterrupted({ recoveredAt = new Date() } = {}) {
+    const statuses = ["PENDING", "PROCESSING", "GENERATED"];
+    const counts = {
+      cancelled: 0,
+      byStatus: Object.fromEntries(statuses.map((status) => [status, 0])),
+      byType: {},
+    };
+    let afterId = 0;
+    while (true) {
+      const batch = await prisma.$transaction(async (tx) => {
+        const records = await tx.generation.findMany({
+          where: {
+            characterId: this.characterId,
+            id: { gt: afterId },
+            status: { in: statuses },
+          },
+          orderBy: { id: "asc" },
+          take: 100,
+          select: { id: true, status: true, type: true, metadata: true },
+        });
+        for (const record of records) {
+          let metadata;
+          try {
+            metadata = JSON.parse(record.metadata ?? "{}");
+          } catch {}
+          if (
+            !metadata ||
+            typeof metadata !== "object" ||
+            Array.isArray(metadata)
+          )
+            metadata = { recoveryOriginalMetadata: record.metadata };
+          const result = await tx.generation.updateMany({
+            where: {
+              id: record.id,
+              characterId: this.characterId,
+              status: record.status,
+            },
+            data: {
+              status: "CANCELLED",
+              metadata: JSON.stringify({
+                ...metadata,
+                recovery: {
+                  version: 1,
+                  reason: "startup_interrupted",
+                  previousStatus: record.status,
+                  recoveredAt: recoveredAt.toISOString(),
+                  policy: "cancel_without_replay",
+                },
+              }),
+            },
+          });
+          if (result.count !== 1)
+            throw new Error("Generation changed during startup recovery.");
+        }
+        return records;
+      });
+      if (!batch.length) return counts;
+      for (const record of batch) {
+        counts.cancelled++;
+        counts.byStatus[record.status]++;
+        counts.byType[record.type] = (counts.byType[record.type] ?? 0) + 1;
+      }
+      afterId = batch.at(-1).id;
+    }
+  }
+
+  /**
    * Cancel all processing/generated generations for a channel.
    * @param {string} channelId - Channel ID
    * @param {string} [type="CHAT"] - Generation type to cancel
@@ -200,7 +271,7 @@ export class GenerationRepository {
         channelId,
         characterId: this.characterId,
         type,
-        status: { in: ["PROCESSING", "GENERATED"] },
+        status: { in: ["PENDING", "PROCESSING", "GENERATED"] },
       },
       data: {
         status: "CANCELLED",
@@ -214,7 +285,7 @@ export class GenerationRepository {
     const result = await prisma.generation.updateMany({
       where: {
         characterId: this.characterId,
-        status: { in: ["PROCESSING", "GENERATED"] },
+        status: { in: ["PENDING", "PROCESSING", "GENERATED"] },
       },
       data: { status: "CANCELLED" },
     });
@@ -226,7 +297,7 @@ export class GenerationRepository {
       where: {
         characterId: this.characterId,
         channel: { platform },
-        status: { in: ["PROCESSING", "GENERATED"] },
+        status: { in: ["PENDING", "PROCESSING", "GENERATED"] },
       },
       data: { status: "CANCELLED" },
     });
