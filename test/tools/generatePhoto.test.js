@@ -1,3 +1,4 @@
+import { ToolExecutionContextFactory } from "../../src/tools/ToolExecutionContextFactory.js";
 import test from "node:test";
 import assert from "node:assert";
 import fs from "fs/promises";
@@ -104,7 +105,7 @@ test("generate_photo uses plain photo generation for body-detail follow-ups", as
 });
 
 function buildContext({ generateImage }) {
-  return {
+  return new ToolExecutionContextFactory({
     imageGenerator: { generate: generateImage },
     characterId: "test",
     configManager: {
@@ -118,6 +119,7 @@ function buildContext({ generateImage }) {
       create: async () => ({ id: "generation-id" }),
       updateDetailsAndStatusIfCurrent: async () => true,
     },
-    channel: { id: "channel-id" },
-  };
+  })
+    .create({ channel: { id: "channel-id" } })
+    .forTool(generatePhoto);
 }

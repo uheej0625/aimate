@@ -1,5 +1,4 @@
 import { jsonSchema } from "ai";
-import { executeImageGenerationTool } from "../ImageGenerationToolRunner.js";
 import { resolveCharacterFileById } from "../../character/config.js";
 
 /** @type {import('../ToolRegistry.js').ToolDef} */
@@ -76,9 +75,8 @@ export default {
    * @param {Object} context
    */
   execute: async (args, context) => {
-    return executeImageGenerationTool(
+    return context.generateImage(
       args,
-      context,
       buildPhotoSpec(args, context.characterId),
     );
   },

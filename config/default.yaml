@@ -1,0 +1,69 @@
+app:
+  name: AiMate
+  version: 1.0.0
+  environment: development
+  timezone: Asia/Seoul
+  language: ko-KR
+character: seoa # CLI 기본 선택. Discord Host는 목록 전체 실행.
+characters:
+  - id: seoa
+    connections:
+      discord: {}
+      cli: {}
+    settings: {} # ai/conversation/messages/humanize/features/tools의 캐릭터별 덮어쓰기
+ai:
+  decision:
+    provider: gateway
+    model: parallel/parallel-decisions-fast # AI Gateway Decision 모델
+    prompt: default
+    timeoutMs: 10000
+    providerOptions: {}
+  vertex:
+    projectId: "" # VERTEX_PROJECT_ID 환경 변수로도 지정 가능
+    location: global
+  chat:
+    provider: vertex
+    model: gemini-4-argon
+    nativeTools:
+      webSearch: false
+      webScraping: false
+    prompt: default
+    # null인 생성 옵션은 SDK에 전달하지 않는다.
+    temperature: null
+    maxOutputTokens: null
+    topP: null
+    topK: null
+    maxRetries: 3
+    providerOptions: {}
+  embedding:
+    provider: gateway
+    model: null
+  summary:
+    provider: gateway
+    model: openai/gpt-5-mini
+  image:
+    provider: gateway
+    model: openai/gpt-image-2
+    prompt: default
+    includeTimeContext: true
+    maxRetries: 3
+    providerOptions: {}
+conversation:
+  responseMode: decision # buffer: 기존 방식(API 불필요), decision: 참여 여부 판단
+  maxContextMessages: 20
+  historyLimit: null # Chat에서 처리한 과거 관찰 수. null은 전체, 미처리 입력은 항상 보존
+  bufferTimeout: 5000 # ms
+  decision: {} # 응답 판단.md 참고. 재정의할 항목만 지정
+messages:
+  maxLength: 1900
+humanize:
+  enabled: true
+  typingDelayMin: 1000
+  typingDelayMax: 2000
+  typingDelayPerChar: 60
+logging:
+  level: info
+features:
+  enableDM: true
+tools:
+  maxSteps: 5

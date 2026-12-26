@@ -1,34 +1,118 @@
 import test from "node:test";
-import assert from "node:assert";
-import { createConfigManager } from "../../../src/config/index.js";
-import { createDiscordApplication } from "../../../src/platforms/discord/createDiscordApplication.js";
+import assert from "node:assert/strict";
+import { ChannelType } from "discord.js";
+import { createDiscordConnection } from "../../../src/platforms/discord/createDiscordApplication.js";
+import { EventBus } from "../../../src/core/EventBus.js";
+import { DiscordPolicyService } from "../../../src/platforms/discord/policy/DiscordPolicyService.js";
 
-test("createDiscordApplication registers commands and events without a service locator", async (t) => {
-  const configManager = createConfigManager({
-    env: {
-      AI_GATEWAY_API_KEY: "test-key",
-      VERTEX_PROJECT_ID: "test-project",
-    },
-    watch: false,
-  });
-  t.after(() => configManager.close());
-
-  const eventHandlers = new Map();
-  const onceHandlers = new Map();
+test("Discord connection gates events until identity preparation and activation", async () => {
+  const handlers = new Map();
+  let received = 0,
+    initialized = 0;
   const client = {
     commands: new Map(),
-    channels: {
-      fetch: async () => null,
+    on: (name, handler) => handlers.set(name, handler),
+    once: (name, handler) => handlers.set(name, handler),
+    user: { id: "bot", username: "fixture" },
+    async login(token) {
+      assert.equal(token, "test-token");
     },
-    on: (name, handler) => eventHandlers.set(name, handler),
-    once: (name, handler) => onceHandlers.set(name, handler),
-    user: null,
+    destroy() {},
+    channels: { fetch: async () => null },
   };
+  const configManager = {
+    get: (key) => (key === "character" ? "fixture" : undefined),
+  };
+  const connection = createDiscordConnection({
+    configManager,
+    client,
+    env: { AIMATE_DISCORD_FIXTURE_TOKEN: "test-token" },
+  });
+  const app = {
+    pendingWork: new Set(),
+    eventBus: new EventBus(),
+    conversationBuffer: { waiting: () => [] },
+    async stopDisabledConversations() {},
+    botAccountService: {
+      async initBotAccount(account) {
+        assert.equal(account.platformId, "bot");
+        initialized++;
+      },
+    },
+    messageHandler: {
+      async handle() {
+        received++;
+        return { changed: false };
+      },
+    },
+  };
+  await connection.attach(app);
+  const message = {
+    id: "m",
+    channelId: "channel",
+    partial: true,
+    channel: { id: "channel" },
+    client,
+  };
+  handlers.get("messageCreate")(message);
+  await connection.prepare();
+  handlers.get("messageCreate")(message);
+  assert.equal(received, 0);
+  assert.equal(initialized, 1);
+  await connection.activate();
+  handlers.get("messageCreate")(message);
+  await new Promise(setImmediate);
+  assert.equal(received, 1);
+  await connection.close();
+  handlers.get("messageCreate")(message);
+  assert.equal(received, 1);
+  assert.equal(client.commands.size, 6);
+});
 
-  await createDiscordApplication({ configManager, client });
+test("Discord cleanup has a deadline and destroys the transport once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release;
+  const pending = new Promise((resolve) => {
+    release = resolve;
+  });
+  t.mock.method(DiscordPolicyService.prototype, "close", () => pending);
+  let destroyed = 0;
+  const connection = createDiscordConnection({
+    configManager: { get: () => "fixture" },
+    client: {
+      destroy: async () => {
+        destroyed++;
+      },
+    },
+  });
+  const closing = connection.close();
+  assert.equal(connection.close(), closing);
+  assert.equal(connection.isReady(), false);
+  assert.equal(destroyed, 0);
+  t.mock.timers.tick(5000);
+  await closing;
+  assert.equal(destroyed, 1);
+  assert.equal(connection.state, "closed");
+  release();
+});
 
-  assert.strictEqual(client.commands.size, 5);
-  assert.strictEqual(eventHandlers.size, 5);
-  assert.strictEqual(onceHandlers.size, 1);
-  assert.strictEqual("services" in client, false);
+test("Discord connection uses the character DM setting for its input policy", async (t) => {
+  t.mock.method(
+    DiscordPolicyService.prototype,
+    "isLogChannel",
+    async () => false,
+  );
+  const client = {
+    channels: { fetch: async (id) => ({ id, type: ChannelType.DM }) },
+  };
+  const channel = { platform: "discord", platformChannelId: "dm" };
+  for (const enableDM of [true, false]) {
+    const config = { character: "fixture", "features.enableDM": enableDM };
+    const connection = createDiscordConnection({
+      configManager: { get: (key) => config[key] },
+      client,
+    });
+    connection.state = "active";
+    assert.equal(await connection.isEnabled(channel), enableDM);
+  }
 });

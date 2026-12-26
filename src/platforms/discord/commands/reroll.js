@@ -1,6 +1,7 @@
 import { ApplicationCommandType, MessageFlags } from "discord.js";
 import { createLogger } from "../../../core/logger.js";
 import { adaptChannel } from "../adapter.js";
+import { PolicyType } from "../../../policies/Policy.js";
 
 const logger = createLogger("Discord:Reroll");
 
@@ -13,8 +14,19 @@ export default {
    * 해당 Generation에 속한 봇의 메시지를 모두 삭제하고 재생성합니다.
    * @param {import("discord.js").MessageContextMenuCommandInteraction} interaction
    */
-  async execute(interaction, { rerollConversation }) {
+  async execute(interaction, { rerollConversation, discordPolicyService }) {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    if (
+      !(await discordPolicyService.isAllowed(
+        adaptChannel(interaction.channel),
+        PolicyType.CONVERSATION,
+      ))
+    ) {
+      await interaction.editReply({
+        content: "대화가 비활성화된 채널에서는 재생성할 수 없어요.",
+      });
+      return;
+    }
 
     const plan = await rerollConversation.prepare({
       platform: "discord",
@@ -49,7 +61,12 @@ export default {
       } catch (error) {
         if (error.code === 10008) deletedIds.push(platformMessageId);
         logger.warn(
-          { err: error, platformId: platformMessageId },
+          {
+            event: "reroll.message_delete.failed",
+            err: error,
+            platformMessageId,
+            generationId: plan.generationId,
+          },
           "Discord 메시지 개별 삭제 실패 (이미 지워졌을 수 있음)",
         );
       }
@@ -73,11 +90,18 @@ export default {
         },
       });
       logger.info(
-        { generationId: plan.generationId, deletedCount },
+        {
+          event: "reroll.completed",
+          generationId: plan.generationId,
+          deletedCount,
+        },
         "재생성(Reroll)을 위해 기존 메시지 삭제 완료",
       );
     } catch (err) {
-      logger.error({ err }, "재생성(Reroll) 중 ChatFlow 실행 실패");
+      logger.error(
+        { event: "reroll.failed", generationId: plan.generationId, err },
+        "재생성(Reroll) 중 ChatFlow 실행 실패",
+      );
     }
   },
 };

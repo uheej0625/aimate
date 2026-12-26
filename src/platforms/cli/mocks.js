@@ -27,12 +27,16 @@ export function createMockChannel({
   mockClient,
   onSend = null,
   onTyping = null,
+  readHistory = null,
 }) {
   const mockChannel = {
     platform: "cli",
     platformChannelId: channelId,
+    constraints: { maxTextLength: Infinity, attachments: false },
+    ...(readHistory ? { readHistory } : {}),
     sendTyping: async () => onTyping?.(),
     send: async (payload) => {
+      const createdAt = new Date();
       const content =
         typeof payload === "string" ? payload : (payload?.content ?? "");
 
@@ -45,6 +49,7 @@ export function createMockChannel({
 
       return adaptMessageData({
         id: uuidv4(),
+        createdAt,
         content,
         channelId,
         guildId: null,

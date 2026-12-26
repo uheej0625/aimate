@@ -2,7 +2,7 @@ import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { tool } from "ai";
-import { createLogger } from "../core/logger.js";
+import { createLogger, elapsedMs, withLogContext } from "../core/logger.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,6 +14,8 @@ const logger = createLogger("ToolRegistry");
  * @property {boolean} [enabled]
  * @property {string[]} [platforms]
  * @property {string[]} [requires]
+ * @property {string[]} [channelCapabilities] - Required ChannelPort methods.
+ * @property {string} [targetPlatform] - Connected account to use independently of input platform.
  * @property {string} description
  * @property {Object} inputSchema
  * @property {(input: Object, context: Object) => Promise<unknown>} execute
@@ -28,7 +30,7 @@ const logger = createLogger("ToolRegistry");
  * 툴 필터링 조건 (AND):
  *   1. tool.enabled === true
  *   2. tool.platforms 에 현재 platform 포함 (또는 '*')
- *   3. tool.requires 의 모든 서비스에 대한 API Key가 config에 존재
+ *   3. tool.requires 의 기능이 설정되어 있음 (현재 'image'만 지원)
  */
 export class ToolRegistry {
   /**
@@ -46,7 +48,7 @@ export class ToolRegistry {
    * @param {string}   toolDef.name        - 툴 이름 (LLM에 노출되는 식별자)
    * @param {boolean}  toolDef.enabled     - false 이면 항상 비활성화
    * @param {string[]} toolDef.platforms   - '*' 또는 플랫폼 ID 배열 ('discord', 'telegram', 'cli', …)
-   * @param {string[]} toolDef.requires    - 필요한 서비스 키 배열 ('novelai', 'openai', …)
+   * @param {string[]} toolDef.requires    - 필요한 기능 배열 (현재 'image'만 지원)
    * @param {string}   toolDef.description - 모델에 노출되는 툴 설명
    * @param {Object}   toolDef.inputSchema - AI SDK inputSchema
    * @param {Function} toolDef.execute     - async (args, context) => result
@@ -103,12 +105,22 @@ export class ToolRegistry {
             this.register(toolDef);
           }
         } catch (err) {
-          console.error(`Failed to load tool from ${file}:`, err);
+          logger.error(
+            { event: "tools.load.failed", file, err },
+            "Tool module failed to load",
+          );
         }
       }
     } catch (err) {
-      console.error(`Failed to read tool directory ${dirPath}:`, err);
+      logger.error(
+        { event: "tools.directory.failed", directory: dirPath, err },
+        "Tool directory failed to load",
+      );
     }
+    logger.info(
+      { event: "tools.loaded", toolCount: this.tools.size },
+      "Application tools loaded",
+    );
   }
 
   /**
@@ -116,7 +128,7 @@ export class ToolRegistry {
    * @param {string} platform - 현재 대화 플랫폼 ('discord', 'telegram', 'cli', …)
    * @returns {Object[]} 활성화된 툴 정의 배열
    */
-  getActiveTools(platform) {
+  getActiveTools(platform, context = {}) {
     return [...this.tools.values()].filter((tool) => {
       // 1. enabled 체크
       if (!tool.enabled) return false;
@@ -125,50 +137,131 @@ export class ToolRegistry {
       const platformOk =
         tool.platforms.includes("*") || tool.platforms.includes(platform);
       if (!platformOk) return false;
+      if (
+        tool.channelCapabilities?.some(
+          (name) => typeof context.channelPort?.[name] !== "function",
+        )
+      )
+        return false;
+      if (tool.targetPlatform && !context.canUseTool?.(tool)) return false;
+      if (
+        tool.requires.includes("image") &&
+        context.channelPort?.constraints?.attachments === false
+      )
+        return false;
 
-      // 3. 자격증명 체크
-      const credentialsOk = tool.requires.every((service) => {
-        if (service === "image") {
-          return !!this.configManager.get("ai.image.model");
-        }
-
-        const key = `secrets.${service}ApiKey`;
-        return this.configManager.has(key) && !!this.configManager.get(key);
-      });
-      if (!credentialsOk) return false;
+      // 인증 검증은 provider 경계에서 수행하며 도구에는 인증 값을 전달하지 않는다.
+      const capabilitiesOk = tool.requires.every(
+        (service) =>
+          service === "image" && !!this.configManager.get("ai.image.model"),
+      );
+      if (!capabilitiesOk) return false;
 
       return true;
     });
   }
 
   createToolSet(platform, context) {
+    const activeTools = this.getActiveTools(platform, context);
+    logger.debug(
+      {
+        event: "tools.selected",
+        platform,
+        toolNames: activeTools.map((tool) => tool.name),
+      },
+      "Application tools selected",
+    );
     return Object.fromEntries(
-      this.getActiveTools(platform).map((toolDef) => [
+      activeTools.map((toolDef) => [
         toolDef.name,
         tool({
           description: toolDef.description,
           inputSchema: toolDef.inputSchema,
           execute: async (input, options = {}) => {
-            try {
-              const result = await toolDef.execute(input ?? {}, {
-                ...context,
+            const abortSignal =
+              options.abortSignal && context?.abortSignal
+                ? AbortSignal.any([context.abortSignal, options.abortSignal])
+                : (options.abortSignal ?? context?.abortSignal);
+            return withLogContext(
+              {
+                platform,
+                channelId: context?.channel?.id,
+                generationId: context?.generationId,
+                toolName: toolDef.name,
                 toolCallId: options.toolCallId,
-                messages: options.messages,
-                abortSignal: options.abortSignal ?? context.abortSignal,
-              });
+              },
+              async () => {
+                const startedAt = performance.now();
+                logger.info(
+                  { event: "tool.started" },
+                  "Application tool started",
+                );
+                try {
+                  abortSignal?.throwIfAborted();
+                  if (
+                    context?.delivery?.canDeliver &&
+                    !(await context.delivery.canDeliver())
+                  ) {
+                    throw new DOMException(
+                      "Conversation is disabled in this channel.",
+                      "AbortError",
+                    );
+                  }
+                  abortSignal?.throwIfAborted();
+                  if (toolDef.targetPlatform && !context.canUseTool?.(toolDef))
+                    throw new Error(
+                      "Tool target is unavailable or disallowed.",
+                    );
+                  const result = await toolDef.execute(input ?? {}, {
+                    platform,
+                    toolCallId: options.toolCallId,
+                    abortSignal,
+                    ...context?.forTool?.(toolDef, abortSignal),
+                  });
 
-              logger.info(
-                { tool: toolDef.name, input, result },
-                "Tool executed",
-              );
-              return result;
-            } catch (error) {
-              logger.error(
-                { err: error, toolName: toolDef.name },
-                "Tool execution error",
-              );
-              return { error: error.message };
-            }
+                  const cancelled = abortSignal?.aborted;
+                  const failed =
+                    result?.error != null ||
+                    result?.success === false ||
+                    result?.status === "error" ||
+                    result?.status === "failed";
+                  logger[cancelled ? "debug" : failed ? "warn" : "info"](
+                    {
+                      event: cancelled
+                        ? "tool.cancelled"
+                        : failed
+                          ? "tool.failed"
+                          : "tool.completed",
+                      outcome: cancelled
+                        ? "cancelled"
+                        : failed
+                          ? "failed"
+                          : "success",
+                      durationMs: elapsedMs(startedAt),
+                      reason: failed
+                        ? result?.error != null
+                          ? "returned_error"
+                          : "reported_failure"
+                        : undefined,
+                    },
+                    "Application tool finished",
+                  );
+                  return result;
+                } catch (error) {
+                  const cancelled =
+                    abortSignal?.aborted || error.name === "AbortError";
+                  logger[cancelled ? "debug" : "error"](
+                    {
+                      event: cancelled ? "tool.cancelled" : "tool.failed",
+                      err: error,
+                      durationMs: elapsedMs(startedAt),
+                    },
+                    "Application tool execution stopped",
+                  );
+                  return { error: error.message };
+                }
+              },
+            );
           },
         }),
       ]),

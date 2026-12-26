@@ -1,5 +1,4 @@
 import { jsonSchema } from "ai";
-import { executeImageGenerationTool } from "../ImageGenerationToolRunner.js";
 import { resolveCharacterFileById } from "../../character/config.js";
 
 /** @type {import('../ToolRegistry.js').ToolDef} */
@@ -68,7 +67,7 @@ export default {
       context.characterId,
       "reference.png",
     );
-    return executeImageGenerationTool(args, context, {
+    return context.generateImage(args, {
       toolName: "generate_selfie",
       templateFile: "selfie.md",
       imageOptions: { size: "1024x1536" },

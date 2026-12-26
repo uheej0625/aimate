@@ -14,7 +14,7 @@ export class ChannelRepository {
    * @returns {Promise<Object>} The channel record
    */
   async upsert(channelData) {
-    const { platform, platformId, serverId, scope } = channelData;
+    const { platform, platformId, serverId } = channelData;
 
     return await prisma.channel.upsert({
       where: {
@@ -25,13 +25,11 @@ export class ChannelRepository {
       },
       update: {
         serverId: serverId || undefined,
-        scope: scope ?? undefined,
       },
       create: {
         platform,
         platformId,
         serverId,
-        scope: scope ?? null,
       },
     });
   }
@@ -43,7 +41,7 @@ export class ChannelRepository {
    * @returns {Promise<Object|null>}
    */
   async findByPlatformId(platform, platformId) {
-    return await prisma.channel.findUnique({
+    const record = await prisma.channel.findUnique({
       where: {
         platform_platformId: {
           platform,
@@ -52,8 +50,12 @@ export class ChannelRepository {
       },
       include: {
         server: true,
+        _count: { select: { logSubscriptions: true } },
       },
     });
+    return (
+      record && { ...record, logEnabled: record._count.logSubscriptions > 0 }
+    );
   }
 
   /**
@@ -62,12 +64,16 @@ export class ChannelRepository {
    * @returns {Promise<Object|null>}
    */
   async findById(id) {
-    return await prisma.channel.findUnique({
+    const record = await prisma.channel.findUnique({
       where: { id },
       include: {
         server: true,
+        _count: { select: { logSubscriptions: true } },
       },
     });
+    return (
+      record && { ...record, logEnabled: record._count.logSubscriptions > 0 }
+    );
   }
 
   /**

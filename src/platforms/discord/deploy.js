@@ -1,6 +1,9 @@
 import { fixWindowsEncoding } from "../../utils/system.js";
 import { loadEnv } from "../../config/env.js";
-import { createConfigManager } from "../../config/index.js";
+import {
+  createConfigManager,
+  createCharacterConfigManager,
+} from "../../config/index.js";
 import { configureLogger } from "../../core/logger.js";
 
 fixWindowsEncoding();
@@ -21,14 +24,6 @@ const logger = createLogger("Deploy");
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-let token;
-try {
-  token = getRequiredDiscordToken(configManager);
-} catch (error) {
-  logger.fatal({ err: error }, "Discord token configuration is invalid");
-  process.exit(1);
-}
-
 // 커맨드 파일 로드
 const commandsPath = join(__dirname, "commands");
 const commandFiles = readdirSync(commandsPath).filter((f) => f.endsWith(".js"));
@@ -39,42 +34,66 @@ for (const file of commandFiles) {
   const command = mod.default || mod;
   if (command?.data) {
     commands.push(command.data);
-    logger.info({ command: command.data.name }, "📌 등록 예정");
+    logger.debug(
+      { event: "commands.deploy.selected", commandName: command.data.name },
+      "Command selected for deployment",
+    );
   }
 }
 
-const rest = new REST({ version: "10" }).setToken(token);
-
+const { getCharacterDefinitions } = await import("../../config/characters.js");
+const { selectedDefinitions, readCharacterOption } = await import(
+  "../../config/selection.js"
+);
+let failed = false;
 try {
-  const application = await rest.get(Routes.currentApplication());
-  const clientId = application.id;
-
-  logger.info({ count: commands.length }, "🚀 Discord에 커맨드 등록 시작...");
-
-  const guildId = process.env.DISCORD_GUILD_ID;
-
-  let data;
-  if (guildId) {
-    // 길드 등록 (즉시 반영)
-    data = await rest.put(Routes.applicationGuildCommands(clientId, guildId), {
-      body: commands,
+  for (const { id } of selectedDefinitions(
+    getCharacterDefinitions(configManager),
+    { platform: "discord", characterId: readCharacterOption() },
+  )) {
+    const settings = createCharacterConfigManager({
+      characterId: id,
+      watch: false,
+      source: configManager,
     });
-    logger.info(
-      { guildId, count: data.length },
-      "✅ 길드에 커맨드를 즉시 등록했습니다.",
-    );
-  } else {
-    // 전역 등록 (반영까지 최대 1시간 소요)
-    data = await rest.put(Routes.applicationCommands(clientId), {
-      body: commands,
-    });
-    logger.info({ count: data.length }, "✅ 커맨드를 전역 등록했습니다.");
-    logger.info("⏳ 전역 커맨드 반영까지 최대 1시간이 걸릴 수 있습니다.");
-    logger.info(
-      "   즉시 테스트하려면 DISCORD_GUILD_ID를 .env에 추가한 후 다시 실행하세요.",
-    );
+    try {
+      const rest = new REST({ version: "10" }).setToken(
+        getRequiredDiscordToken(settings),
+      );
+      const application = await rest.get(Routes.currentApplication());
+      const guildId = process.env.DISCORD_GUILD_ID;
+      await rest.put(
+        guildId
+          ? Routes.applicationGuildCommands(application.id, guildId)
+          : Routes.applicationCommands(application.id),
+        { body: commands },
+      );
+      logger.info(
+        {
+          event: "commands.deploy.completed",
+          characterId: id,
+          guildId,
+          count: commands.length,
+        },
+        "Discord commands deployed",
+      );
+    } catch (error) {
+      failed = true;
+      logger.error(
+        { event: "commands.deploy.failed", characterId: id, err: error },
+        "Discord command deployment failed",
+      );
+    } finally {
+      settings.close();
+    }
   }
 } catch (error) {
-  logger.fatal({ err: error }, "❌ 커맨드 등록 중 오류");
-  process.exit(1);
+  failed = true;
+  logger.error(
+    { event: "commands.deploy.failed", err: error },
+    "Invalid deployment selection",
+  );
+} finally {
+  configManager.close();
 }
+if (failed) process.exitCode = 1;

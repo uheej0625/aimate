@@ -1,4 +1,4 @@
-import { createLogger } from "../core/logger.js";
+import { createLogger, elapsedMs, withLogContext } from "../core/logger.js";
 
 const logger = createLogger("ConversationBuffer");
 
@@ -13,29 +13,54 @@ export class ConversationBuffer {
    */
   constructor(chatFlow, configManager, conversationSession) {
     this.chatFlow = chatFlow;
-    this.configManager = configManager;
     this.conversationSession = conversationSession;
     this.buffers = new Map();
-    this.BUFFER_TIMEOUT = this.configManager.get("conversation.bufferTimeout");
+    this.timeoutMs = configManager.get("conversation.bufferTimeout") ?? 5000;
   }
 
-  /**
-   * Add a request to the buffer.
-   * @param {import('../application/contracts.js').ConversationRequest} request
-   */
-  async add(request) {
-    if (request.turnId) return this.schedule(request);
-    const key = this.getKey(request.channelPort);
-    return await this.conversationSession.run(key, () =>
-      this.schedule({
-        ...request,
-        turnId: this.conversationSession.begin(key),
+  async add(input, scope) {
+    const request = await scope.replace(input, input.receivedAt);
+    if (!request) return;
+    try {
+      this.schedule(request);
+    } catch (error) {
+      this.conversationSession.settle(
+        this.conversationSession.key(input.channelPort),
+        request.turnId,
+      );
+      throw error;
+    }
+  }
+
+  waiting() {
+    return Array.from(
+      this.buffers.values(),
+      ({ platform, platformChannelId, turnId }) => ({
+        platform,
+        platformChannelId,
+        waitingId: turnId,
       }),
     );
   }
 
   schedule(request) {
-    const key = this.getKey(request.channelPort);
+    const key = this.conversationSession.key(request.channelPort);
+    const fields = {
+      platform: request.channelPort.platform,
+      platformChannelId: request.channelPort.platformChannelId,
+      channelId: request.internalChannelId,
+      turnId: request.turnId,
+    };
+    const scheduledAt = performance.now();
+    logger.debug(
+      {
+        ...fields,
+        event: "buffer.scheduled",
+        replaced: this.buffers.has(key),
+        timeoutMs: this.timeoutMs,
+      },
+      "Conversation buffer scheduled",
+    );
 
     // Clear existing timer if any (user is still typing)
     if (this.buffers.has(key)) {
@@ -45,19 +70,29 @@ export class ConversationBuffer {
     // Set new timer
     const timer = setTimeout(() => {
       this.buffers.delete(key);
-      this.chatFlow.execute(request).catch((error) => {
-        logger.error(
-          {
-            err: error,
-            platform: request.channelPort.platform,
-            platformChannelId: request.channelPort.platformChannelId,
-          },
-          "ChatFlow error",
-        );
-      });
-    }, this.BUFFER_TIMEOUT);
+      logger.debug(
+        {
+          ...fields,
+          event: "buffer.fired",
+          durationMs: elapsedMs(scheduledAt),
+        },
+        "Conversation buffer fired",
+      );
+      withLogContext(fields, () => this.chatFlow.execute(request)).catch(
+        (error) => {
+          logger.error(
+            {
+              err: error,
+              ...fields,
+              event: "buffer.execution.failed",
+            },
+            "ChatFlow error",
+          );
+        },
+      );
+    }, this.timeoutMs);
 
-    this.buffers.set(key, { timer, turnId: request.turnId });
+    this.buffers.set(key, { timer, ...fields });
   }
 
   /**
@@ -65,7 +100,7 @@ export class ConversationBuffer {
    * @returns {boolean}
    */
   has(channel) {
-    return this.buffers.has(this.getKey(channel));
+    return this.buffers.has(this.conversationSession.key(channel));
   }
 
   /**
@@ -73,34 +108,41 @@ export class ConversationBuffer {
    * @param {import('../application/contracts.js').ChannelPort} channel
    */
   clear(channel) {
-    const key = this.getKey(channel);
+    const key = this.conversationSession.key(channel);
 
     if (this.buffers.has(key)) {
       const { timer, turnId } = this.buffers.get(key);
       clearTimeout(timer);
       this.buffers.delete(key);
       this.conversationSession.settle(key, turnId);
+      logger.debug(
+        {
+          event: "buffer.cleared",
+          platform: channel.platform,
+          platformChannelId: channel.platformChannelId,
+          turnId,
+        },
+        "Conversation buffer cleared",
+      );
       return true;
     }
 
     return false;
   }
 
-  getKey(channelPort) {
-    return JSON.stringify([
-      channelPort.platform,
-      channelPort.platformChannelId,
-    ]);
-  }
-
   /**
    * Clear all buffers. (graceful shutdown 시 호출)
    */
   clearAll() {
-    for (const { timer } of this.buffers.values()) {
+    const count = this.buffers.size;
+    for (const [key, { timer, turnId }] of this.buffers) {
       clearTimeout(timer);
+      this.conversationSession.settle(key, turnId);
     }
     this.buffers.clear();
-    this.conversationSession.clearAll();
+    logger.debug(
+      { event: "buffer.cleared_all", count },
+      "Conversation buffers cleared",
+    );
   }
 }

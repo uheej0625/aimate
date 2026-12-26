@@ -1,5 +1,5 @@
 import { AppEvents } from "../core/EventBus.js";
-import { createLogger } from "../core/logger.js";
+import { createLogger, elapsedMs, withLogContext } from "../core/logger.js";
 
 const logger = createLogger("ChatFlow");
 
@@ -13,9 +13,10 @@ export class ChatFlow {
     generationLifecycle,
     failureHandler,
     eventBus,
-    generationAbortRegistry,
     conversationSession,
+    conversationPolicy = null,
   }) {
+    this.tasks = new Map();
     Object.assign(this, {
       chatContextPreparer,
       channelRepository,
@@ -24,177 +25,353 @@ export class ChatFlow {
       generationLifecycle,
       failureHandler,
       eventBus,
-      generationAbortRegistry,
       conversationSession,
+      conversationPolicy,
     });
   }
 
-  async execute({
-    channelPort,
-    internalChannelId,
-    botId,
-    turnId = null,
-    rerollGenerationId = null,
-  }) {
-    const session = this.conversationSession;
-    const key = session.key(channelPort);
-    const run = (operation) => session.run(key, operation);
-    const isCurrent = () =>
-      session.isCurrent(key, turnId) && !abortSignal?.aborted;
-    let generation;
-    let channelRecord;
-    let abortSignal;
-    let deliveredAt;
-    let sentAt;
-    let settled = false;
-    const payload = () => ({
-      generation,
-      channelRecord,
-      platform: channelPort.platform,
-    });
-    const cancel = async (reason) => {
-      if (generation) await this.generationLifecycle.cancel(generation.id);
-      await this.eventBus.emitAsync(AppEvents.GenerationCancelled, {
-        ...payload(),
-        reason,
-      });
-    };
-    const delivery = {
-      run,
-      isCurrent,
-      onDelivered: () => {
-        deliveredAt = session.now();
-        sentAt = new Date();
+  execute(request) {
+    if (this.closed) return Promise.resolve();
+    if (!request.turnId) throw new Error("ChatFlow requires an issued turnId.");
+    const task = withLogContext(
+      {
+        platform: request.channelPort.platform,
+        characterId: this.generationLifecycle.generationRepository?.characterId,
+        platformChannelId: request.channelPort.platformChannelId,
+        channelId: request.internalChannelId,
+        generationType: "CHAT",
+        rerollGenerationId: request.rerollGenerationId ?? undefined,
       },
-    };
+      () => this.executeTurn(request),
+    );
+    this.tasks.set(task, request.channelPort.platform);
+    task.then(
+      () => this.tasks.delete(task),
+      () => this.tasks.delete(task),
+    );
+    return task;
+  }
+
+  async executeTurn(request) {
+    const turn = this.#createTurn(request);
+    logger.debug(
+      { ...turn.fields(), event: "generation.requested" },
+      "Chat generation requested",
+    );
 
     try {
-      const started = await run(async () => {
-        if (turnId && !isCurrent()) return false;
-        turnId ??= session.begin(key);
-        channelRecord =
-          await this.channelRepository.findById(internalChannelId);
-        if (!channelRecord)
-          throw new Error(`Channel ${internalChannelId} no longer exists.`);
-        this.generationAbortRegistry.abortChannel(internalChannelId);
-        await this.generationLifecycle.cancelActiveForChannel(
-          internalChannelId,
+      if (!(await this.#startTurn(turn))) return;
+      await withLogContext(turn.fields(), async () => {
+        logger.info({ event: "generation.started" }, "Chat generation started");
+        await this.eventBus.emitAsync(
+          AppEvents.GenerationStarted,
+          turn.payload(),
         );
-        generation =
-          await this.generationLifecycle.startChatGeneration(channelRecord);
-        abortSignal = this.generationAbortRegistry.register(
-          internalChannelId,
-          generation.id,
-        );
-        return true;
-      });
-      if (!started) return;
-      await this.eventBus.emitAsync(AppEvents.GenerationStarted, {
-        ...payload(),
-      });
 
-      const prepared = await run(async () => {
-        if (!isCurrent()) return null;
-        const input = await this.chatContextPreparer.prepare(
-          internalChannelId,
-          botId,
-          channelRecord,
-          rerollGenerationId,
-        );
-        const recorded = await this.generationLifecycle.recordInput(
-          generation.id,
-          input,
-        );
-        return recorded === false ? null : input;
-      });
-      if (!prepared) return await cancel("cancelled_before_input_record");
-      if (
-        !isCurrent() ||
-        !(await this.generationLifecycle.canGenerate(generation.id))
-      ) {
-        return await cancel("status_changed");
-      }
-      const aiResult = await this.chatGenerator.generate(
-        prepared.context,
-        prepared.systemInstruction,
-        channelPort.platform,
-        channelRecord,
-        { abortSignal, channelPort, generationId: generation.id, delivery },
-      );
-      if (!isCurrent()) return await cancel("aborted_during_generation");
-      const accepted = await run(async () => {
-        if (!isCurrent()) return false;
-        return (
-          await this.generationLifecycle.recordGeneratedOutput(
-            generation.id,
-            aiResult,
-          )
-        ).shouldProceed;
-      });
-      if (!accepted) return await cancel("cancelled_during_generation");
-
-      for (const message of aiResult.messages) {
+        const prepared = await this.#prepareInput(turn);
+        if (!prepared)
+          return await this.#cancel(turn, "cancelled_before_input_record");
         if (
-          !isCurrent() ||
-          !(await this.messageSender.send(
-            channelPort,
-            message,
-            generation.id,
-            delivery,
-          ))
+          !(await turn.delivery.canDeliver()) ||
+          !(await this.generationLifecycle.canGenerate(turn.generation.id))
         ) {
-          return await cancel("send_cancelled");
+          return await this.#cancel(turn, "status_changed");
         }
-      }
-      if (!sentAt)
-        throw new Error(
-          "The generated response contained no deliverable messages or successful message actions.",
-        );
-      const completed = await run(async () => {
-        if (!isCurrent()) return false;
-        const result = await this.generationLifecycle.complete(
-          generation.id,
-          sentAt,
-        );
-        if (result) {
-          session.settle(key, turnId, deliveredAt);
-          settled = true;
-        }
-        return result;
-      });
-      if (!completed) return await cancel("cancelled_before_completion");
-      // Consumers receive the same fixed input that was used by this generation.
-      generation.input = JSON.stringify({
-        messages: prepared.inputMessages.map((content, index) => ({
-          id: prepared.messageIds[index],
-          content,
-        })),
-        eventSnapshot: prepared.eventSnapshot,
-      });
-      await this.eventBus.emitAsync(AppEvents.GenerationCompleted, {
-        ...payload(),
-        aiResult,
+
+        const aiResult = await this.#runModel(turn, prepared);
+        if (!turn.isCurrent())
+          return await this.#cancel(turn, "aborted_during_generation");
+        if (!(await this.#recordOutput(turn, aiResult)))
+          return await this.#cancel(turn, "cancelled_during_generation");
+        if (!(await this.#deliverMessages(turn, aiResult.messages)))
+          return await this.#cancel(turn, "send_cancelled");
+        if (!(await this.#complete(turn, prepared, aiResult)))
+          return await this.#cancel(turn, "cancelled_before_completion");
       });
     } catch (error) {
-      if (generation && !isCurrent()) {
-        await cancel("aborted_during_generation");
+      if (turn.generation && !turn.isCurrent()) {
+        await this.#cancel(turn, "aborted_during_generation");
       } else {
-        logger.error({ err: error }, "Error processing response");
-        await this.failureHandler.handle({
-          error,
-          generation,
-          channelRecord,
-          channel: channelPort,
-          delivery: { run, isCurrent },
-        });
+        logger.error(
+          {
+            ...turn.fields(),
+            event: "generation.failed",
+            err: error,
+            stage: turn.stage,
+            stageDurationMs: elapsedMs(turn.stageStartedAt),
+            durationMs: elapsedMs(turn.startedAt),
+          },
+          "Chat generation failed",
+        );
+        await withLogContext(turn.fields(), () =>
+          this.failureHandler.handle({
+            error,
+            generation: turn.generation,
+            channelRecord: turn.channelRecord,
+            channel: turn.channelPort,
+            delivery: turn.delivery,
+          }),
+        );
       }
     } finally {
-      if (generation)
-        this.generationAbortRegistry.unregister(
-          internalChannelId,
-          generation.id,
+      if (turn.generation) turn.claim.unregister(turn.generation.id);
+      if (turn.claim && !turn.settled)
+        await turn.run(() =>
+          this.conversationSession.settle(turn.key, turn.turnId),
         );
-      if (!settled && turnId) await run(() => session.settle(key, turnId));
     }
+  }
+
+  #createTurn(request) {
+    const session = this.conversationSession;
+    const startedAt = performance.now();
+    const turn = {
+      ...request,
+      claim: null,
+      rerollGenerationId: request.rerollGenerationId ?? null,
+      key: session.key(request.channelPort),
+      sentAt: null,
+      settled: false,
+      startedAt,
+      stage: "start",
+      stageStartedAt: startedAt,
+    };
+    turn.run = (operation) => session.run(turn.key, operation);
+    turn.isCurrent = () =>
+      !this.closed &&
+      session.accepts(turn.channelPort) &&
+      session.isCurrent(turn.key, turn.turnId) &&
+      !turn.abortSignal?.aborted;
+    turn.fields = () => ({
+      turnId: turn.turnId,
+      generationId: turn.generation?.id,
+    });
+    turn.payload = () => ({
+      generation: turn.generation,
+      channelRecord: turn.channelRecord,
+      platform: turn.channelPort.platform,
+    });
+    turn.delivery = {
+      run: turn.run,
+      isCurrent: turn.isCurrent,
+      canDeliver: async () =>
+        turn.isCurrent() &&
+        (!this.conversationPolicy ||
+          (await this.conversationPolicy.isEnabled(turn.channelPort))) &&
+        turn.isCurrent(),
+      onDelivered: () => {
+        session.recordDelivery(turn.key, turn.turnId);
+        turn.deliveredAt = session.now();
+        turn.sentAt = new Date();
+      },
+    };
+    return turn;
+  }
+
+  async #startTurn(turn) {
+    const started = await turn.run(async (scope) => {
+      turn.claim = scope.start(turn);
+      if (!turn.claim) return false;
+      if (!(await turn.delivery.canDeliver())) {
+        await scope.close();
+        return false;
+      }
+      turn.channelRecord = await this.channelRepository.findById(
+        turn.internalChannelId,
+      );
+      if (!turn.channelRecord)
+        throw new Error(`Channel ${turn.internalChannelId} no longer exists.`);
+      if (!turn.isCurrent()) return false;
+      turn.generation = await this.generationLifecycle.startChatGeneration(
+        turn.channelRecord,
+      );
+      if (!turn.isCurrent()) {
+        await this.generationLifecycle.cancel(turn.generation.id);
+        return false;
+      }
+      turn.abortSignal = turn.claim.register(turn.generation.id);
+      return true;
+    });
+    if (!started)
+      logger.debug(
+        { ...turn.fields(), event: "generation.skipped", reason: "stale_turn" },
+        "Stale turn skipped",
+      );
+    return started;
+  }
+
+  async #prepareInput(turn) {
+    this.#nextStage(turn, "prepare_input");
+    const prepared = await turn.run(async () => {
+      if (!turn.isCurrent()) return null;
+      const input = await this.chatContextPreparer.prepare(
+        turn.internalChannelId,
+        turn.botId,
+        turn.channelRecord,
+        turn.rerollGenerationId,
+      );
+      const recorded = await this.generationLifecycle.recordInput(
+        turn.generation.id,
+        input,
+      );
+      if (recorded !== false)
+        this.conversationSession.recordInput(
+          turn.key,
+          turn.turnId,
+          input.observationSnapshot?.throughInclusive ?? 0,
+        );
+      return recorded === false ? null : input;
+    });
+    if (prepared)
+      logger.debug(
+        {
+          event: "generation.input.prepared",
+          contextMessageCount: prepared.context.length,
+          inputMessageCount: prepared.messageIds.length,
+          observationCount:
+            prepared.observationSnapshot?.observations?.length ?? 0,
+        },
+        "Generation input prepared",
+      );
+    return prepared;
+  }
+
+  #runModel(turn, prepared) {
+    this.#nextStage(turn, "model");
+    return this.chatGenerator.generate(
+      prepared.context,
+      prepared.systemInstruction,
+      turn.channelPort.platform,
+      turn.channelRecord,
+      {
+        abortSignal: turn.abortSignal,
+        channelPort: turn.channelPort,
+        generationId: turn.generation.id,
+        delivery: turn.delivery,
+        participantResolver: prepared.participantResolver,
+      },
+    );
+  }
+
+  #recordOutput(turn, aiResult) {
+    this.#nextStage(turn, "record_output");
+    return turn.run(async () => {
+      if (!(await turn.delivery.canDeliver())) return false;
+      return (
+        await this.generationLifecycle.recordGeneratedOutput(
+          turn.generation.id,
+          aiResult,
+        )
+      ).shouldProceed;
+    });
+  }
+
+  async #deliverMessages(turn, messages) {
+    this.#nextStage(turn, "delivery");
+    for (const message of messages) {
+      if (
+        !turn.isCurrent() ||
+        !(await this.messageSender.send(
+          turn.channelPort,
+          message,
+          turn.generation.id,
+          turn.delivery,
+        ))
+      ) {
+        return false;
+      }
+    }
+    if (!turn.sentAt && messages.length > 0)
+      throw new Error(
+        "The generated response contained no deliverable messages or successful message actions.",
+      );
+    return true;
+  }
+
+  async #complete(turn, prepared, aiResult) {
+    this.#nextStage(turn, "complete");
+    const completed = await turn.run(async () => {
+      if (!(await turn.delivery.canDeliver())) return false;
+      const result = await this.generationLifecycle.complete(
+        turn.generation.id,
+        turn.sentAt,
+      );
+      if (result) {
+        this.conversationSession.settle(
+          turn.key,
+          turn.turnId,
+          turn.deliveredAt,
+        );
+        turn.settled = true;
+      }
+      return result;
+    });
+    if (!completed) return false;
+
+    this.#logStageCompleted(turn);
+    logger.info(
+      {
+        event: "generation.completed",
+        messageCount: aiResult.messages.length,
+        delivered: !!turn.sentAt,
+        durationMs: elapsedMs(turn.startedAt),
+      },
+      "Chat generation completed",
+    );
+    // Consumers receive the same fixed input that was used by this generation.
+    turn.generation.input = JSON.stringify({
+      messages: prepared.inputMessages.map((content, index) => ({
+        id: prepared.messageIds[index],
+        content,
+      })),
+      observationSnapshot: prepared.observationSnapshot,
+    });
+    await this.eventBus.emitAsync(AppEvents.GenerationCompleted, {
+      ...turn.payload(),
+      aiResult,
+    });
+    return true;
+  }
+
+  async #cancel(turn, reason) {
+    if (turn.generation)
+      await this.generationLifecycle.cancel(turn.generation.id);
+    logger.info(
+      {
+        ...turn.fields(),
+        event: "generation.cancelled",
+        reason,
+        stage: turn.stage,
+        delivered: !!turn.sentAt,
+        durationMs: elapsedMs(turn.startedAt),
+      },
+      "Chat generation cancelled",
+    );
+    await this.eventBus.emitAsync(AppEvents.GenerationCancelled, {
+      ...turn.payload(),
+      reason,
+    });
+  }
+
+  #nextStage(turn, stage) {
+    this.#logStageCompleted(turn);
+    turn.stage = stage;
+    turn.stageStartedAt = performance.now();
+    logger.debug(
+      { ...turn.fields(), event: "generation.stage.started", stage },
+      "Generation stage started",
+    );
+  }
+
+  #logStageCompleted(turn) {
+    logger.debug(
+      {
+        ...turn.fields(),
+        event: "generation.stage.completed",
+        stage: turn.stage,
+        durationMs: elapsedMs(turn.stageStartedAt),
+      },
+      "Generation stage completed",
+    );
   }
 }

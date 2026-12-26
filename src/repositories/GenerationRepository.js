@@ -9,10 +9,8 @@ export class GenerationRepository {
   /**
    * @param {import('../config/ConfigManager.js').default} [configManager]
    */
-  constructor(configManager = null) {
-    this.characterId = configManager
-      ? getRequiredCharacterId(configManager)
-      : null;
+  constructor(configManager) {
+    this.characterId = getRequiredCharacterId(configManager);
   }
 
   /**
@@ -30,6 +28,8 @@ export class GenerationRepository {
       characterId = this.characterId,
     } = generationData;
 
+    if (characterId !== this.characterId)
+      throw new Error("Generation ownership conflict.");
     return await prisma.generation.create({
       data: {
         channelId,
@@ -43,9 +43,7 @@ export class GenerationRepository {
   }
 
   /**
-   * Record the user messages consumed by a chat generation as one unit.
-   * The generation input snapshot and message links must either both persist
-   * or both be rolled back.
+   * Freeze consumed input without changing the output ownership of any message.
    *
    * @param {number} generationId
    * @param {{inputMessages: string[], messageIds: number[]}} input
@@ -53,20 +51,21 @@ export class GenerationRepository {
    */
   async recordInputWithMessages(
     generationId,
-    { inputMessages, messageIds, eventSnapshot },
+    { inputMessages, messageIds, observationSnapshot },
   ) {
     const input = JSON.stringify({
       messages: inputMessages.map((content, index) => ({
         id: messageIds[index] ?? null,
         content,
       })),
-      eventSnapshot,
+      observationSnapshot,
     });
 
     return await prisma.$transaction(async (tx) => {
       const generation = await tx.generation.updateMany({
         where: {
           id: generationId,
+          characterId: this.characterId,
           status: "PROCESSING",
         },
         data: { input },
@@ -79,12 +78,11 @@ export class GenerationRepository {
       const ids = [...new Set(messageIds.filter((id) => id !== null))];
       if (ids.length === 0) return true;
 
-      const messages = await tx.message.updateMany({
+      const count = await tx.message.count({
         where: { id: { in: ids } },
-        data: { generationId },
       });
 
-      if (messages.count !== ids.length) {
+      if (count !== ids.length) {
         throw new Error(
           `Cannot record input for generation ${generationId} because one or more messages are missing.`,
         );
@@ -97,16 +95,31 @@ export class GenerationRepository {
   async completeChat(generationId, sentAt) {
     return await prisma.$transaction(async (tx) => {
       const generation = await tx.generation.findUnique({
-        where: { id: generationId },
+        where: { id: generationId, characterId: this.characterId },
       });
       if (generation?.status !== "GENERATED") return false;
+      const metadata = JSON.parse(generation.metadata ?? "{}") ?? {};
       const result = await tx.generation.updateMany({
-        where: { id: generationId, status: "GENERATED" },
-        data: { status: "COMPLETED", sentAt },
+        where: {
+          id: generationId,
+          characterId: this.characterId,
+          status: "GENERATED",
+        },
+        data: {
+          status: "COMPLETED",
+          sentAt,
+          metadata: JSON.stringify({
+            ...metadata,
+            timings: {
+              ...metadata.timings,
+              completedAt: new Date().toISOString(),
+            },
+          }),
+        },
       });
       if (result.count !== 1) return false;
       const snapshot = generation.input
-        ? JSON.parse(generation.input).eventSnapshot
+        ? JSON.parse(generation.input).observationSnapshot
         : null;
       if (snapshot) {
         const { characterId, channelId } = generation;
@@ -115,7 +128,7 @@ export class GenerationRepository {
           create: {
             characterId,
             channelId,
-            handledThroughEventId: snapshot.throughInclusive,
+            handledThroughObservationId: snapshot.throughInclusive,
           },
           update: {},
         });
@@ -123,9 +136,9 @@ export class GenerationRepository {
           where: {
             characterId,
             channelId,
-            handledThroughEventId: { lt: snapshot.throughInclusive },
+            handledThroughObservationId: { lt: snapshot.throughInclusive },
           },
-          data: { handledThroughEventId: snapshot.throughInclusive },
+          data: { handledThroughObservationId: snapshot.throughInclusive },
         });
       }
       return true;
@@ -134,7 +147,7 @@ export class GenerationRepository {
 
   async discard(generationId) {
     await prisma.generation.update({
-      where: { id: generationId },
+      where: { id: generationId, characterId: this.characterId },
       data: { discardedAt: new Date() },
     });
   }
@@ -147,7 +160,7 @@ export class GenerationRepository {
    */
   async updateStatus(generationId, status) {
     return await prisma.generation.update({
-      where: { id: generationId },
+      where: { id: generationId, characterId: this.characterId },
       data: { status },
     });
   }
@@ -166,12 +179,84 @@ export class GenerationRepository {
     const result = await prisma.generation.updateMany({
       where: {
         id: generationId,
+        characterId: this.characterId,
         status: { in: statuses },
       },
       data: { status },
     });
 
     return result.count === 1;
+  }
+
+  /**
+   * Cancel interrupted work without replaying output or acknowledging its input.
+   * Caller MUST hold exclusive startup ownership for this DB and character.
+   * Batches bound transaction size; committed batches remain safe on retry.
+   */
+  async recoverInterrupted({ recoveredAt = new Date() } = {}) {
+    const statuses = ["PENDING", "PROCESSING", "GENERATED"];
+    const counts = {
+      cancelled: 0,
+      byStatus: Object.fromEntries(statuses.map((status) => [status, 0])),
+      byType: {},
+    };
+    let afterId = 0;
+    while (true) {
+      const batch = await prisma.$transaction(async (tx) => {
+        const records = await tx.generation.findMany({
+          where: {
+            characterId: this.characterId,
+            id: { gt: afterId },
+            status: { in: statuses },
+          },
+          orderBy: { id: "asc" },
+          take: 100,
+          select: { id: true, status: true, type: true, metadata: true },
+        });
+        for (const record of records) {
+          let metadata;
+          try {
+            metadata = JSON.parse(record.metadata ?? "{}");
+          } catch {}
+          if (
+            !metadata ||
+            typeof metadata !== "object" ||
+            Array.isArray(metadata)
+          )
+            metadata = { recoveryOriginalMetadata: record.metadata };
+          const result = await tx.generation.updateMany({
+            where: {
+              id: record.id,
+              characterId: this.characterId,
+              status: record.status,
+            },
+            data: {
+              status: "CANCELLED",
+              metadata: JSON.stringify({
+                ...metadata,
+                recovery: {
+                  version: 1,
+                  reason: "startup_interrupted",
+                  previousStatus: record.status,
+                  recoveredAt: recoveredAt.toISOString(),
+                  policy: "cancel_without_replay",
+                },
+              }),
+            },
+          });
+          if (result.count !== 1)
+            throw new Error("Generation changed during startup recovery.");
+        }
+        return records;
+      });
+      if (!batch.length) return counts;
+      for (const record of batch) {
+        counts.cancelled++;
+        counts.byStatus[record.status]++;
+        counts.byType[record.type] = (counts.byType[record.type] ?? 0) + 1;
+      }
+      afterId = batch.at(-1).id;
+    }
   }
 
   /**
@@ -184,8 +269,9 @@ export class GenerationRepository {
     const result = await prisma.generation.updateMany({
       where: {
         channelId,
+        characterId: this.characterId,
         type,
-        status: { in: ["PROCESSING", "GENERATED"] },
+        status: { in: ["PENDING", "PROCESSING", "GENERATED"] },
       },
       data: {
         status: "CANCELLED",
@@ -197,10 +283,24 @@ export class GenerationRepository {
   /** Cancel every generation that can still produce an external side effect. */
   async cancelInProgress() {
     const result = await prisma.generation.updateMany({
-      where: { status: { in: ["PROCESSING", "GENERATED"] } },
+      where: {
+        characterId: this.characterId,
+        status: { in: ["PENDING", "PROCESSING", "GENERATED"] },
+      },
       data: { status: "CANCELLED" },
     });
     return result.count;
+  }
+
+  async cancelPlatform(platform) {
+    return await prisma.generation.updateMany({
+      where: {
+        characterId: this.characterId,
+        channel: { platform },
+        status: { in: ["PENDING", "PROCESSING", "GENERATED"] },
+      },
+      data: { status: "CANCELLED" },
+    });
   }
 
   /**
@@ -210,7 +310,7 @@ export class GenerationRepository {
    */
   async findById(generationId) {
     return await prisma.generation.findUnique({
-      where: { id: generationId },
+      where: { id: generationId, characterId: this.characterId },
     });
   }
 
@@ -222,6 +322,7 @@ export class GenerationRepository {
   async findCompletedImageByOutput(filename) {
     return await prisma.generation.findFirst({
       where: {
+        characterId: this.characterId,
         type: "IMAGE",
         status: "COMPLETED",
         output: filename,
@@ -243,7 +344,7 @@ export class GenerationRepository {
    */
   async updateDetails(generationId, details) {
     return await prisma.generation.update({
-      where: { id: generationId },
+      where: { id: generationId, characterId: this.characterId },
       data: prepareDetails(details),
     });
   }
@@ -268,6 +369,7 @@ export class GenerationRepository {
     const result = await prisma.generation.updateMany({
       where: {
         id: generationId,
+        characterId: this.characterId,
         status: { in: statuses },
       },
       data: {

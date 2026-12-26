@@ -8,9 +8,10 @@ datasource db {
 }
 
 model User {
-  id       String            @id @default(uuid())
-  accounts PlatformAccount[]
-  memories Memory[]
+  id          String            @id @default(uuid())
+  characterId String?           @unique
+  accounts    PlatformAccount[]
+  memories    Memory[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -58,21 +59,47 @@ model Channel {
   platform   String
   platformId String
 
-  scope         String? // "global" | "server" | "channel"
-  lastMessageNo Int     @default(0)
+  lastMessageNo    Int               @default(0)
+  logSubscriptions LogSubscription[]
 
   serverId String?
   server   Server? @relation(fields: [serverId], references: [id])
 
   messages           Message[]
   generations        Generation[]
-  events             Event[]
+  observations       Observation[]
   conversationStates ConversationState[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@unique([platform, platformId])
+}
+
+// Typed access policy for a platform scope; adapters supply the scope hierarchy.
+model Policy {
+  characterId      String
+  platform         String
+  platformServerId String?
+  type             String
+  scope            String
+  targetId         String
+  effect           String? // allow, deny; null inherits
+  temporaryEffect  String?
+  expiresAt        DateTime?
+  updatedBy        String
+  updatedAt        DateTime  @updatedAt
+
+  @@id([characterId, platform, type, scope, targetId])
+  @@index([characterId, platform, platformServerId, type])
+}
+
+model LogSubscription {
+  characterId String
+  channelId   String
+  channel     Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@id([characterId, channelId])
 }
 
 model Message {
@@ -98,11 +125,12 @@ model Message {
   generationId Int?
   generation   Generation? @relation(fields: [generationId], references: [id])
 
-  memories Memory[]
-  events   Event[]
+  memories     Memory[]
+  observations Observation[]
 
   deletedAt DateTime?
   editedAt  DateTime?
+  sentAt    DateTime? // Original platform send time; unknown when unavailable.
   isBot     Boolean   @default(false)
 
   createdAt DateTime @default(now())
@@ -112,7 +140,7 @@ model Message {
   @@unique([channelId, channelMessageNo])
 }
 
-model Event {
+model Observation {
   id Int @id @default(autoincrement())
 
   characterId String
@@ -126,7 +154,8 @@ model Event {
   platform          String
   platformMessageId String
   kind              String // READ, EDIT, DELETE, SENT
-  source            String @default("LIVE") // LIVE or HISTORY
+  source            String  @default("LIVE") // LIVE or HISTORY
+  observationKey    String? // Stable delivery/revision key; explicit HISTORY reads have no key.
 
   snapshotContent         String?
   snapshotAttachmentsJson String?
@@ -139,15 +168,16 @@ model Event {
 
   observedAt DateTime @default(now())
 
+  @@unique([characterId, platform, platformMessageId, observationKey])
   @@index([characterId, channelId, id])
   @@index([platform, platformMessageId, id])
 }
 
 model ConversationState {
-  characterId           String
-  channelId             String
-  channel               Channel @relation(fields: [channelId], references: [id])
-  handledThroughEventId Int     @default(0)
+  characterId                 String
+  channelId                   String
+  channel                     Channel @relation(fields: [channelId], references: [id])
+  handledThroughObservationId Int     @default(0)
 
   @@id([characterId, channelId])
 }
@@ -156,7 +186,7 @@ model Generation {
   id Int @id @default(autoincrement())
 
   characterId String
-  type        String @default("CHAT") // "CHAT", "IMAGE", "VOICE", "EMBEDDING"
+  type        String @default("CHAT") // "CHAT", "IMAGE", "DECISION", "VOICE", "EMBEDDING"
 
   channelId String
   channel   Channel @relation(fields: [channelId], references: [id])
@@ -170,10 +200,10 @@ model Generation {
   // 사용된 프롬프트 이름 (content/prompts/ 하위 폴더명, e.g., "default", "experiment")
   prompt String?
 
-  // 입력: chat → user 메시지 원문 배열 (JSON), image → 프롬프트 원문
+  // 입력: chat → user 메시지 원문 배열 (JSON), image → 프롬프트 원문, decision → 판단 state와 관찰 범위 (JSON)
   input String?
 
-  // 출력: chat → AI 응답 메시지 원문 배열 (JSON), image → 파일명/경로
+  // 출력: chat → AI 응답 메시지 원문 배열 (JSON), image → 파일명/경로, decision → action과 확률 (JSON)
   output String?
 
   // 도메인별 선택적 부가 데이터 (없으면 null)
@@ -182,7 +212,7 @@ model Generation {
   discardedAt DateTime?
 
   messages       Message[]
-  events         Event[]
+  observations   Observation[]
   messageActions MessageAction[]
 
   createdAt DateTime @default(now())

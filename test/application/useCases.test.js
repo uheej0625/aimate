@@ -1,49 +1,10 @@
+import { testSession } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert";
-import { ActivateChannel } from "../../src/application/ActivateChannel.js";
 import { StoredMessageService } from "../../src/application/StoredMessageService.js";
 import { GetGenerationInfo } from "../../src/application/GetGenerationInfo.js";
 import { RerollConversation } from "../../src/application/RerollConversation.js";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
 import { ChannelCatalog } from "../../src/application/ChannelCatalog.js";
-
-test("ActivateChannel resolves a server and activates its channel", async () => {
-  const serverCalls = [];
-  const channelCalls = [];
-  const useCase = new ActivateChannel(
-    {
-      upsert: async (data) => {
-        channelCalls.push(data);
-        return { id: "channel" };
-      },
-    },
-    {
-      upsert: async (data) => {
-        serverCalls.push(data);
-        return { id: "server" };
-      },
-    },
-  );
-
-  await useCase.execute({
-    platform: "discord",
-    platformChannelId: "channel-1",
-    platformServerId: "server-1",
-    scope: "channel",
-  });
-
-  assert.deepStrictEqual(serverCalls, [
-    { platform: "discord", platformId: "server-1" },
-  ]);
-  assert.deepStrictEqual(channelCalls, [
-    {
-      platform: "discord",
-      platformId: "channel-1",
-      serverId: "server",
-      scope: "channel",
-    },
-  ]);
-});
 
 test("StoredMessageService uses the common event handler for confirmed deletions", async () => {
   const calls = [];
@@ -75,21 +36,25 @@ test("StoredMessageService uses the common event handler for confirmed deletions
 test("GetGenerationInfo returns a parsed generation DTO", async () => {
   const createdAt = new Date("2026-08-09T00:00:00Z");
   const updatedAt = new Date("2026-08-09T00:01:00Z");
-  const useCase = new GetGenerationInfo({
-    findByPlatformId: async () => ({
-      generation: {
-        id: 7,
-        type: "CHAT",
-        status: "COMPLETED",
-        input: JSON.stringify({
-          messages: [{ id: 1, content: "hello" }],
-        }),
-        output: JSON.stringify(["hi"]),
-        createdAt,
-        updatedAt,
-      },
-    }),
-  });
+  const useCase = new GetGenerationInfo(
+    {
+      findByPlatformId: async () => ({
+        generation: {
+          id: 7,
+          characterId: "fixture",
+          type: "CHAT",
+          status: "COMPLETED",
+          input: JSON.stringify({
+            messages: [{ id: 1, content: "hello" }],
+          }),
+          output: JSON.stringify(["hi"]),
+          createdAt,
+          updatedAt,
+        },
+      }),
+    },
+    "fixture",
+  );
 
   const result = await useCase.execute({
     platform: "discord",
@@ -112,31 +77,48 @@ test("GetGenerationInfo returns a parsed generation DTO", async () => {
 test("RerollConversation prepares cleanup and reruns the conversation", async () => {
   const deleted = [];
   const requests = [];
-  const useCase = new RerollConversation(
-    {
+  const useCase = new RerollConversation({
+    messageRepository: {
       findByPlatformId: async () => ({
         generationId: 7,
         isBot: true,
-        generation: { channelId: "internal-channel-1", input: "{}" },
+        generation: {
+          characterId: "fixture",
+          channelId: "internal-channel-1",
+          input: "{}",
+        },
       }),
       findByGenerationId: async () => [
-        { platformId: "reply-1", isBot: true },
-        { platformId: "reply-2", isBot: true },
-        { platformId: "user-input", isBot: false },
+        { platform: "discord", platformId: "reply-1", isBot: true },
+        { platform: "discord", platformId: "reply-2", isBot: true },
       ],
     },
-    {
+    messageService: {
+      characterId: "fixture",
+      channelRepository: {
+        findById: async () => ({
+          platform: "discord",
+          platformId: "channel-1",
+        }),
+      },
       deleteMessages: async (...args) => {
         deleted.push(args);
         return { deletedCount: 2 };
       },
     },
-    {
+    chatFlow: {
       execute: async (request) => requests.push(request),
     },
-    { discard: async (id) => assert.equal(id, 7) },
-    new ConversationSession(),
-  );
+    generationLifecycle: {
+      generationRepository: {
+        findById: async () => ({ channelId: "internal-channel-1" }),
+      },
+      discard: async (id) => assert.equal(id, 7),
+    },
+    conversationSession: testSession(),
+    conversationBuffer: { clear() {} },
+    conversationPolicy: { isEnabled: async () => true },
+  });
 
   const plan = await useCase.prepare({
     platform: "discord",
@@ -170,8 +152,13 @@ test("RerollConversation prepares cleanup and reruns the conversation", async ()
       { observed: false },
     ],
   ]);
+  assert.ok(requests[0].turnId);
   assert.deepStrictEqual(requests, [
-    { ...conversationRequest, rerollGenerationId: 7 },
+    {
+      ...conversationRequest,
+      rerollGenerationId: 7,
+      turnId: requests[0].turnId,
+    },
   ]);
 });
 
@@ -195,6 +182,11 @@ test("ChannelCatalog maps repository records to channel DTOs", async () => {
           content: "hello",
           createdAt: updatedAt,
         },
+      ],
+    },
+    {
+      list: async () => [
+        { scope: "channel", targetId: "channel-1", effect: "allow" },
       ],
     },
   );

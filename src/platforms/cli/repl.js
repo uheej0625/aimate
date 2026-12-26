@@ -1,13 +1,13 @@
 import { v4 as uuidv4 } from "uuid";
-import { CLI_BOT_ID, CLI_USER_ID } from "./constants.js";
+import { CLI_USER_ID } from "./constants.js";
 import { adaptIncomingMessage } from "./adapter.js";
 import { createMockChannel } from "./mocks.js";
 import { ChatTui } from "./tui.js";
 
-function toViewMessage(record) {
+function toViewMessage(record, botId) {
   return {
     id: record.id,
-    role: record.authorPlatformId === CLI_BOT_ID ? "assistant" : "user",
+    role: record.authorPlatformId === botId ? "assistant" : "user",
     content: record.content,
     createdAt: record.createdAt,
   };
@@ -23,6 +23,7 @@ export async function startRepl({
   channelCatalog,
   messageHandler,
   mockClient,
+  readHistory,
   onQuit = null,
 }) {
   const tui = new ChatTui();
@@ -33,6 +34,7 @@ export async function startRepl({
     const channel = createMockChannel({
       channelId,
       mockClient,
+      readHistory: (options) => readHistory(channelId, options),
       onTyping: () => tui.setBusy(channelId, true),
       onSend: (content) => {
         tui.addMessage(channelId, {
@@ -49,7 +51,9 @@ export async function startRepl({
   };
 
   const toViewChannel = (record) => {
-    const messages = record.messages.map(toViewMessage);
+    const messages = record.messages.map((message) =>
+      toViewMessage(message, mockClient.user.id),
+    );
     makeChannelObject(record.id);
     return {
       id: record.id,
@@ -66,7 +70,6 @@ export async function startRepl({
       await channelCatalog.create({
         platform: "cli",
         platformChannelId: uuidv4(),
-        scope: "channel",
       }),
     ];
   }
@@ -80,7 +83,6 @@ export async function startRepl({
         const channel = await channelCatalog.create({
           platform: "cli",
           platformChannelId: id,
-          scope: "channel",
         });
         makeChannelObject(id);
         tui.addChannel({
@@ -101,6 +103,7 @@ export async function startRepl({
       const channel = makeChannelObject(channelId);
       const message = {
         id: uuidv4(),
+        createdAt: new Date(),
         content,
         channelId,
         guildId: null,
@@ -117,7 +120,7 @@ export async function startRepl({
         id: message.id,
         role: "user",
         content,
-        createdAt: new Date(),
+        createdAt: message.createdAt,
       });
       tui.setBusy(channelId, true);
       try {

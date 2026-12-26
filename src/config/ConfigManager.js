@@ -1,62 +1,89 @@
 import fs from "fs";
 import path from "path";
 import chokidar from "chokidar";
+import { parse } from "yaml";
+import { createLogger } from "../core/logger.js";
+import { ConfigurationError } from "./ConfigurationError.js";
+
+const logger = createLogger("ConfigManager");
 
 /**
  * Configuration file manager with hot-reload support
- * Provides CRUD operations for JSON config files
+ * Reads YAML configuration; environment overrides stay in memory.
  */
 class ConfigManager {
-  constructor(configPath = "./config.json", { watch = true } = {}) {
-    this.configPath = path.resolve(configPath);
+  constructor(configPath = "./config.yaml", { onLoad, source } = {}) {
+    this.configPath = source?.configPath ?? path.resolve(configPath);
     this.config = null;
     this.watcher = null;
     this.changeCallbacks = [];
-    this.watch = watch;
+    this.onLoad = onLoad;
+    this.source = source;
+  }
 
+  /** Load before attaching subscriptions or opening a file watcher. */
+  initialize({ watch = true } = {}) {
     this.load();
-    if (this.watch) {
+    if (this.source) {
+      this.unsubscribe = this.source.onChange(() => this.load());
+    } else if (watch) {
       this.setupWatcher();
     }
+    return this;
   }
 
   /**
    * Load config from file
    * @returns {Object|null} Loaded configuration
+   * @throws {ConfigurationError} If the initial load fails
    */
   load() {
+    const previous = this.config;
     try {
-      const data = fs.readFileSync(this.configPath, "utf8");
-      this.config = JSON.parse(data);
+      const config = this.source
+        ? structuredClone(this.source.getAll())
+        : parse(fs.readFileSync(this.configPath, "utf8"), {
+            prettyErrors: false,
+          });
+      if (!config || typeof config !== "object" || Array.isArray(config)) {
+        throw new Error("Configuration must be a YAML mapping.");
+      }
+      if (
+        [
+          config,
+          ...(Array.isArray(config.characters)
+            ? config.characters.map((entry) => entry?.settings)
+            : []),
+        ].some(
+          (settings) =>
+            settings &&
+            (Object.hasOwn(settings, "secrets") ||
+              Object.values(settings.ai ?? {}).some(
+                (purpose) => purpose && Object.hasOwn(purpose, "apiKey"),
+              )),
+        )
+      ) {
+        throw new Error(
+          "Credentials belong in the environment, not in YAML secrets or ai.<purpose>.apiKey.",
+        );
+      }
+      this.config = config;
+      this.onLoad?.(this, previous);
+      if (previous) this.validateReload?.(this);
+      if (previous) this.notifyChange(previous, this.config);
       return this.config;
     } catch (error) {
-      console.error(
-        `Failed to load config from ${this.configPath}:`,
-        error.message,
+      logger.error(
+        {
+          event: "config.load.failed",
+          configPath: this.configPath,
+          err: error,
+        },
+        "Configuration load failed",
       );
-      this.config = {};
+      this.config = previous;
+      if (previous === null) throw new ConfigurationError(error.message);
       return null;
-    }
-  }
-
-  /**
-   * Save current config to file
-   * @returns {boolean} Success status
-   */
-  save() {
-    try {
-      fs.writeFileSync(
-        this.configPath,
-        JSON.stringify(this.config, null, 2),
-        "utf8",
-      );
-      return true;
-    } catch (error) {
-      console.error(
-        `Failed to save config to ${this.configPath}:`,
-        error.message,
-      );
-      return false;
     }
   }
 
@@ -68,29 +95,6 @@ class ConfigManager {
   get(key) {
     if (!key) return this.config;
     return key.split(".").reduce((obj, k) => obj?.[k], this.config);
-  }
-
-  /**
-   * Set value by dot notation path
-   * @param {string} key - Dot notation path (e.g., 'ai.chat.model')
-   * @param {*} value - Value to set
-   * @returns {boolean} Success status
-   */
-  set(key, value) {
-    try {
-      const keys = key.split(".");
-      const lastKey = keys.pop();
-      const target = keys.reduce((obj, k) => {
-        if (!(k in obj)) obj[k] = {};
-        return obj[k];
-      }, this.config);
-
-      target[lastKey] = value;
-      return this.save();
-    } catch (error) {
-      console.error(`Failed to set ${key}:`, error.message);
-      return false;
-    }
   }
 
   /**
@@ -111,29 +115,10 @@ class ConfigManager {
       target[lastKey] = value;
       return true;
     } catch (error) {
-      console.error(`Failed to set ${key}:`, error.message);
-      return false;
-    }
-  }
-
-  /**
-   * Delete value by dot notation path
-   * @param {string} key - Dot notation path (e.g., 'ai.chat.temperature')
-   * @returns {boolean} Success status
-   */
-  delete(key) {
-    try {
-      const keys = key.split(".");
-      const lastKey = keys.pop();
-      const target = keys.reduce((obj, k) => obj?.[k], this.config);
-
-      if (target && lastKey in target) {
-        delete target[lastKey];
-        return this.save();
-      }
-      return false;
-    } catch (error) {
-      console.error(`Failed to delete ${key}:`, error.message);
+      logger.error(
+        { event: "config.set.failed", key, err: error },
+        "In-memory configuration update failed",
+      );
       return false;
     }
   }
@@ -152,28 +137,30 @@ class ConfigManager {
    * Setup file watcher for hot-reload
    */
   setupWatcher() {
-    let debounceTimer = null;
-
     this.watcher = chokidar.watch(this.configPath, {
       persistent: true,
       ignoreInitial: true,
     });
 
     this.watcher.on("change", () => {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        const oldConfig = { ...this.config };
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = setTimeout(() => {
         const newConfig = this.load();
 
         if (newConfig) {
-          console.log("✓ Configuration reloaded from file");
-          this.notifyChange(oldConfig, newConfig);
+          logger.info(
+            { event: "config.reloaded", configPath: this.configPath },
+            "Configuration reloaded",
+          );
         }
       }, 100);
     });
 
     this.watcher.on("error", (error) => {
-      console.error("Config watcher error:", error.message);
+      logger.error(
+        { event: "config.watcher.failed", err: error },
+        "Configuration watcher failed",
+      );
     });
   }
 
@@ -184,6 +171,11 @@ class ConfigManager {
   onChange(callback) {
     if (typeof callback === "function") {
       this.changeCallbacks.push(callback);
+      return () => {
+        this.changeCallbacks = this.changeCallbacks.filter(
+          (item) => item !== callback,
+        );
+      };
     }
   }
 
@@ -197,7 +189,10 @@ class ConfigManager {
       try {
         callback(newConfig, oldConfig);
       } catch (error) {
-        console.error("Config change callback error:", error.message);
+        logger.error(
+          { event: "config.callback.failed", err: error },
+          "Configuration change callback failed",
+        );
       }
     });
   }
@@ -206,9 +201,13 @@ class ConfigManager {
    * Stop watching config file
    */
   close() {
+    clearTimeout(this.debounceTimer);
+    this.unsubscribe?.();
+    this.unsubscribe = null;
     if (this.watcher) {
-      this.watcher.close();
+      const closing = this.watcher.close();
       this.watcher = null;
+      return closing;
     }
   }
 
@@ -218,16 +217,6 @@ class ConfigManager {
    */
   getAll() {
     return { ...this.config };
-  }
-
-  /**
-   * Reset config to default or provided object
-   * @param {Object} defaultConfig - Default configuration
-   * @returns {boolean} Success status
-   */
-  reset(defaultConfig = {}) {
-    this.config = defaultConfig;
-    return this.save();
   }
 }
 

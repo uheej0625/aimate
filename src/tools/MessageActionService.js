@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { createLogger, elapsedMs } from "../core/logger.js";
+
+const logger = createLogger("MessageActionService");
 
 /** Resolves fixed channel references and records confirmed platform actions. */
 export class MessageActionService {
@@ -18,8 +21,9 @@ export class MessageActionService {
   }
 
   reply({ targetMessageNo, text }, context) {
-    if (typeof text !== "string" || !text.trim() || text.length > 2000)
-      throw new Error("Reply text must contain 1–2000 characters.");
+    const maxLength = context?.channelPort?.constraints?.maxTextLength ?? 2000;
+    if (typeof text !== "string" || !text.trim() || text.length > maxLength)
+      throw new Error(`Reply text must contain 1–${maxLength} characters.`);
     return this.execute("reply", targetMessageNo, text, context);
   }
 
@@ -49,7 +53,19 @@ export class MessageActionService {
       .update(JSON.stringify([action, targetMessageNo, value]))
       .digest("hex");
     const executionKey = `${generationId}:${key}`;
-    if (this.inFlight.has(executionKey)) return this.inFlight.get(executionKey);
+    if (this.inFlight.has(executionKey)) {
+      logger.debug(
+        {
+          event: "message.action.reused",
+          action,
+          targetMessageNo,
+          generationId,
+          reason: "in_flight",
+        },
+        "Reusing in-flight message action",
+      );
+      return this.inFlight.get(executionKey);
+    }
     const execution = this.perform(
       action,
       targetMessageNo,
@@ -62,6 +78,7 @@ export class MessageActionService {
   }
 
   async perform(action, targetMessageNo, value, key, context) {
+    const startedAt = performance.now();
     const { channel, channelPort, generationId, delivery, abortSignal } =
       context;
     const run = delivery?.run ?? ((operation) => operation());
@@ -91,20 +108,21 @@ export class MessageActionService {
           throw new Error(
             `Message #${targetMessageNo} is unavailable in the current channel.`,
           );
-        const events = generation.input
-          ? (JSON.parse(generation.input).eventSnapshot?.events ?? [])
+        const observations = generation.input
+          ? (JSON.parse(generation.input).observationSnapshot?.observations ??
+            [])
           : [];
-        const observed = events.some(
-          (event) => event.channelMessageNo === targetMessageNo,
+        const observed = observations.some(
+          (observation) => observation.channelMessageNo === targetMessageNo,
         );
-        if (
-          !observed &&
-          !(target.isBot && target.generationId === generationId)
-        )
+        if (!observed && !(target.generationId === generationId))
           throw new Error(
             `Message #${targetMessageNo} has not been observed by this generation.`,
           );
         if (!isCurrent()) throw new Error("The chat generation was cancelled.");
+        if (delivery?.canDeliver && !(await delivery.canDeliver())) {
+          throw new Error("Conversation is disabled in this channel.");
+        }
         return {
           ...claim,
           // Start the external operation while owning the turn, release its queue immediately.
@@ -121,6 +139,17 @@ export class MessageActionService {
       }
     });
     if (!started.claimed) {
+      logger.debug(
+        {
+          event: "message.action.reused",
+          action,
+          targetMessageNo,
+          generationId,
+          reason: "receipt",
+          receiptId: started.receipt.id,
+        },
+        "Reusing message action receipt",
+      );
       if (!started.receipt.resultJson)
         throw new Error(
           "This action was already started; its outcome is unknown. It will not be repeated.",
@@ -131,6 +160,17 @@ export class MessageActionService {
     try {
       message = await started.dispatch;
     } catch (error) {
+      logger[abortSignal?.aborted ? "debug" : "warn"](
+        {
+          event: "message.action.failed",
+          action,
+          targetMessageNo,
+          generationId,
+          err: error,
+          durationMs: elapsedMs(startedAt),
+        },
+        "Message action delivery failed",
+      );
       const result = { error: error.message };
       await this.actionRepository.recordResult(started.receipt.id, result);
       return result;
@@ -143,6 +183,17 @@ export class MessageActionService {
       observedAt: new Date().toISOString(),
     };
     delivery?.onDelivered?.();
+    logger.debug(
+      {
+        event: "message.action.confirmed",
+        action,
+        targetMessageNo,
+        generationId,
+        platformMessageId: message?.platformMessageId,
+        durationMs: elapsedMs(startedAt),
+      },
+      "Message action delivery confirmed",
+    );
     // Save the receipt first so storage can be retried without sending again.
     await this.retry(() =>
       this.actionRepository.recordResult(started.receipt.id, confirmed),
@@ -164,7 +215,7 @@ export class MessageActionService {
             confirmed.message,
             context.generationId,
             [],
-            { observedAt: new Date(confirmed.observedAt) },
+            { observedAt: new Date(confirmed.observedAt), kind: "SENT" },
           ),
         ),
       );
@@ -178,7 +229,11 @@ export class MessageActionService {
   async retry(operation) {
     try {
       return await operation();
-    } catch {
+    } catch (error) {
+      logger.warn(
+        { event: "message.action.storage.retry", err: error },
+        "Retrying confirmed message action storage",
+      );
       return await operation();
     }
   }

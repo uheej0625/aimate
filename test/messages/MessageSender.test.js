@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MessageSender } from "../../src/messages/MessageSender.js";
+import { captureLogs } from "../helpers/logs.js";
 
 test("MessageSender injects pacing after attachment resolution and reads current delay settings", async () => {
   const config = {
@@ -11,7 +12,7 @@ test("MessageSender injects pacing after attachment resolution and reads current
   };
   const calls = [];
   const saved = [];
-  const file = { attachment: "test.png" };
+  const file = { path: "test.png" };
   const attachments = [{ type: "generated_image", imageId: "1234abcd" }];
   const message = { platformMessageId: "sent-1", content: "hello" };
   const sender = new MessageSender(
@@ -96,6 +97,80 @@ function createHarness(config) {
   return { sender, channel, sent, saved, pacing, typing: () => typing };
 }
 
+test("delivery policy is checked for every chunk and prevents sending after temporary activation expires", async () => {
+  const h = createHarness({
+    "humanize.enabled": false,
+    "messages.maxLength": 32,
+  });
+  let checks = 0;
+  assert.equal(
+    await h.sender.send(h.channel, "a".repeat(64), 1, {
+      canDeliver: async () => ++checks === 1,
+    }),
+    false,
+  );
+  assert.deepEqual(h.sent, ["a".repeat(32)]);
+  assert.deepEqual(h.saved, ["a".repeat(32)]);
+});
+
+test("delivery rechecks access after the final generation lookup", async () => {
+  const h = createHarness({ "humanize.enabled": false });
+  let enabled = true;
+  h.sender.generationRepository.findById = async () => {
+    enabled = false;
+    return { status: "GENERATED" };
+  };
+  assert.equal(
+    await h.sender.send(h.channel, "late output", 1, {
+      canDeliver: async () => enabled,
+    }),
+    false,
+  );
+  assert.deepEqual(h.sent, []);
+});
+
+test("delivery logs distinguish storage retry, permanent storage failure and transport failure", async (t) => {
+  const records = captureLogs(t);
+  const h = createHarness({ "humanize.enabled": false });
+  h.channel.platform = "discord";
+  h.channel.platformChannelId = "channel-1";
+  let attempts = 0;
+  h.sender.messageService.saveMessage = async () => {
+    if (++attempts === 1) throw new Error("temporary database failure");
+  };
+  await h.sender.send(h.channel, "PRIVATE_TEXT", "retry");
+  const retried = records.filter((row) => row.generationId === "retry");
+  assert.equal(
+    retried.filter((row) => row.event === "message.storage.retry").length,
+    1,
+  );
+  assert.ok(retried.some((row) => row.event === "message.storage.completed"));
+  assert.ok(!retried.some((row) => row.level >= 50));
+
+  h.sender.messageService.saveMessage = async () => {
+    throw new Error("database unavailable");
+  };
+  await assert.rejects(h.sender.send(h.channel, "PRIVATE_TEXT", "storage"));
+  const failed = records.find(
+    (row) =>
+      row.generationId === "storage" && row.event === "message.storage.failed",
+  );
+  assert.equal(failed.platformMessageId, "sent-2");
+  assert.equal(h.sent.length, 2);
+
+  h.channel.send = async () => {
+    throw new Error("transport unavailable");
+  };
+  await assert.rejects(h.sender.send(h.channel, "PRIVATE_TEXT", "transport"));
+  assert.ok(
+    records.some(
+      (row) =>
+        row.generationId === "transport" && row.event === "message.send.failed",
+    ),
+  );
+  assert.doesNotMatch(JSON.stringify(records), /PRIVATE_TEXT/);
+});
+
 test("disabled humanize splits and stores long messages without typing, pacing or timers", async (t) => {
   t.mock.method(globalThis, "setTimeout", () => {
     assert.fail("Disabled humanize must not wait before delivery");
@@ -172,8 +247,29 @@ test("cancellation stops remaining split chunks even with humanize disabled", as
 test("disabled humanize does not bypass invalid transport split settings", async () => {
   const h = createHarness({
     "humanize.enabled": false,
-    "messages.maxLength": 2001,
+    "messages.maxLength": 31,
   });
   await assert.rejects(h.sender.send(h.channel, "hello", 1), RangeError);
   assert.deepEqual(h.sent, []);
+});
+
+test("target constraints split delivery and typing is optional", async () => {
+  const h = createHarness({ "humanize.enabled": true });
+  delete h.channel.sendTyping;
+  h.channel.constraints = { maxTextLength: 80, attachments: false };
+  await h.sender.send(h.channel, "x".repeat(200), 1);
+  assert.deepEqual(
+    h.sent.map((text) => text.length),
+    [80, 80, 40],
+  );
+  h.sender.generatedImageAttachmentResolver.resolve = async () => ({
+    cleanText: "photo",
+    files: [{ path: "photo.png" }],
+    generatedImageAttachments: [],
+  });
+  await assert.rejects(
+    h.sender.send(h.channel, "photo", 1),
+    /does not support attachments/,
+  );
+  assert.equal(h.sent.length, 3);
 });

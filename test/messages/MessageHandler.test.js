@@ -1,19 +1,26 @@
+import { testSession, begin } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MessageHandler } from "../../src/messages/MessageHandler.js";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
 
 function harness(overrides = {}) {
   let now = 0;
-  const session = new ConversationSession({ now: () => now });
+  const session = testSession({
+    now: () => now,
+    generationLifecycle: {
+      cancelActiveForChannel: async () => calls.push("cancel"),
+    },
+    generationAbortRegistry: { abortChannel: () => calls.push("abort") },
+  });
   const calls = [];
   const requests = [];
   const channel = { platform: "discord", platformChannelId: "channel" };
   const service = {
-    saveMessage: async () => ({ changed: true }),
+    hasStoredMessage: async () => true,
+    saveMessage: async () => ({ changed: true, observedChanged: true }),
     updateMessage: async (_message, options) => {
       calls.push(["update", options.observed]);
-      return { changed: true };
+      return { changed: true, observedChanged: options.observed };
     },
     deleteMessages: async (_platform, _ids, _channelId, options) => {
       calls.push(["delete", options.observed]);
@@ -22,16 +29,21 @@ function harness(overrides = {}) {
         deletedMessages: [
           { authorId: "user", isBot: false, author: { platformId: "user" } },
         ],
+        observedMessages: options.observed
+          ? [{ authorId: "user", isBot: false, author: { platformId: "user" } }]
+          : [],
       };
     },
     ...overrides,
   };
   const handler = new MessageHandler(
     service,
-    { cancelActiveForChannel: async () => calls.push("cancel") },
-    { add: (request) => requests.push(request) },
+    {
+      add: async (input, scope) =>
+        requests.push(await scope.replace(input, input.receivedAt)),
+      clear: () => calls.push("clear"),
+    },
     { findByPlatformId: async () => ({ id: "internal" }) },
-    { abortChannel: () => calls.push("abort") },
     session,
   );
   const message = {
@@ -64,6 +76,75 @@ function harness(overrides = {}) {
   };
 }
 
+test("decision mode observes and queues input without replacing or aborting the active generation", async () => {
+  const h = harness();
+  h.handler.conversationBuffer.add = (input, scope) => {
+    scope.observe(input);
+    h.requests.push(input);
+  };
+  const turn = await begin(h.session, h.channel);
+  h.calls.length = 0;
+  await h.handle("CREATE");
+  assert.equal(h.session.isCurrent(h.key, turn), true);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].turnId, undefined);
+  assert.deepEqual(h.requests[0].changedMessageIds, ["m1"]);
+  assert.equal(h.requests[0].message.content, "hello");
+  h.session.settle(h.key, turn);
+  h.setTime(700_000);
+  await h.handle("CREATE");
+  assert.equal(h.session.isWatching(h.key), true);
+  assert.equal(h.session.decisionState(h.key).active, false);
+});
+
+test("disabled channels ignore new and unknown partial messages but maintain existing edits and deletes without observing", async () => {
+  const h = harness({
+    saveMessage: () => assert.fail("Disabled input must not be stored"),
+  });
+  h.handler.conversationPolicy = { isEnabled: async () => false };
+  await begin(h.session, h.channel);
+  h.calls.length = 0;
+  assert.deepEqual(
+    await h.handle("CREATE", {
+      message: undefined,
+      loadMessage: () => assert.fail("Must not hydrate"),
+    }),
+    { changed: false },
+  );
+  await h.handle("UPDATE");
+  await h.handle("DELETE");
+  assert.deepEqual(h.calls, [
+    ["update", false],
+    ["delete", false],
+  ]);
+  assert.equal(h.requests.length, 0);
+  h.handler.messageService.hasStoredMessage = async () => false;
+  assert.deepEqual(
+    await h.handle("UPDATE", {
+      message: undefined,
+      platformMessageId: "unknown",
+      loadMessage: () => assert.fail("Must not hydrate unknown edits"),
+    }),
+    { changed: false },
+  );
+});
+
+test("disabling clears buffered work, invalidates the turn and aborts active generation", async () => {
+  const h = harness();
+  await h.handle("CREATE");
+  const turn = h.requests[0].turnId;
+  h.handler.conversationPolicy = { isEnabled: async () => false };
+  h.calls.length = 0;
+  await h.session.closeChannels({
+    policy: h.handler.conversationPolicy,
+    buffer: h.handler.conversationBuffer,
+  });
+  assert.deepEqual(h.calls, ["clear", "abort", "cancel"]);
+  assert.equal(h.session.isCurrent(h.key, turn), false);
+  assert.equal(h.session.isWatching(h.key), false);
+});
+
 test("new input starts watching and cancels active generation before buffering", async () => {
   const h = harness();
   await h.handle("CREATE");
@@ -72,17 +153,57 @@ test("new input starts watching and cancels active generation before buffering",
   assert.equal(h.session.isCurrent(h.key, h.requests[0].turnId), true);
 });
 
+test("a new character observation schedules even when shared message storage did not change", async () => {
+  const h = harness({
+    saveMessage: async () => ({ changed: false, observedChanged: true }),
+  });
+  await h.handle("CREATE");
+  assert.equal(h.requests.length, 1);
+  await h.handle("CREATE", {
+    message: {
+      ...h.message,
+      author: { platformUserId: "external-bot", isBot: true },
+    },
+  });
+  assert.equal(h.requests.length, 1);
+});
+
+test("log channels skip creation, edits and deletions before hydration or storage", async () => {
+  const h = harness({
+    saveMessage: () => assert.fail("Log messages must not be stored"),
+    updateMessage: () => assert.fail("Log edits must not be stored"),
+    deleteMessages: () => assert.fail("Log deletions must not be stored"),
+  });
+  h.handler.channelRepository.findByPlatformId = async () => ({
+    id: "internal",
+    logEnabled: true,
+  });
+  for (const kind of ["CREATE", "UPDATE", "DELETE"]) {
+    assert.deepEqual(
+      await h.handle(kind, {
+        message: undefined,
+        loadMessage: () => assert.fail("Log messages must not be hydrated"),
+      }),
+      { changed: false },
+    );
+  }
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.session.isWatching(h.key), false);
+});
+
 test("bots and duplicate events do not start or prolong watching", async () => {
   const h = harness({
-    saveMessage: async () => ({ changed: false }),
-    updateMessage: async () => ({ changed: false }),
+    saveMessage: async () => ({ changed: false, observedChanged: false }),
+    updateMessage: async () => ({ changed: false, observedChanged: false }),
   });
   await h.handle("CREATE");
   await h.handle("CREATE", {
     message: { ...h.message, author: { platformUserId: "bot", isBot: true } },
   });
   assert.equal(h.session.isWatching(h.key), false);
-  const turn = h.session.begin(h.key);
+  const turn = await begin(h.session, h.channel);
+  h.calls.length = 0;
   h.session.settle(h.key, turn);
   h.setTime(599_999);
   await h.handle("UPDATE");
@@ -120,16 +241,18 @@ test("an empty edit and user deletion remain observable during generation and gr
 
 test("bulk deletion schedules once and bot-only deletion never schedules", async () => {
   const h = harness();
-  h.session.begin(h.key);
+  await begin(h.session, h.channel);
+  h.calls.length = 0;
   await h.handle("DELETE", { platformMessageIds: ["m1", "m2", "m3"] });
   assert.equal(h.requests.length, 1);
   const bots = harness({
     deleteMessages: async () => ({
       deletedCount: 1,
       deletedMessages: [{ isBot: true }],
+      observedMessages: [{ isBot: true }],
     }),
   });
-  bots.session.begin(bots.key);
+  await begin(bots.session, bots.channel);
   await bots.handle("DELETE");
   assert.equal(bots.requests.length, 0);
 });
@@ -140,7 +263,8 @@ test("partial hydration preserves ordering and uses reception time at the ten-mi
     release = resolve;
   });
   const h = harness();
-  const turn = h.session.begin(h.key);
+  const turn = await begin(h.session, h.channel);
+  h.calls.length = 0;
   h.session.settle(h.key, turn);
   h.setTime(599_999);
   const edit = h.handle("UPDATE", {

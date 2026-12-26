@@ -1,7 +1,7 @@
 import { readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { createLogger } from "../../../core/logger.js";
+import { createLogger, withLogContext } from "../../../core/logger.js";
 
 const logger = createLogger("Discord:EventHandler");
 
@@ -24,12 +24,36 @@ export async function loadEvents(client, dependencies = {}) {
     const eventModule = event.default || event;
     const context = { client, ...dependencies };
     const execute = (...args) => {
-      eventModule.execute(...args, context).catch((error) => {
+      if (
+        eventModule.name !== "clientReady" &&
+        dependencies.isAccountReady &&
+        !dependencies.isAccountReady()
+      )
+        return;
+      const item = args[0];
+      const task = withLogContext(
+        {
+          platform: "discord",
+          characterId: dependencies.characterId,
+          platformEvent: eventModule.name,
+          platformChannelId: item?.channelId ?? item?.channel?.id,
+        },
+        async () => eventModule.execute(...args, context),
+      ).catch((error) => {
         logger.error(
-          { err: error, event: eventModule.name },
+          {
+            err: error,
+            event: "platform.event.failed",
+            platform: "discord",
+            platformChannelId: item?.channelId ?? item?.channel?.id,
+            interactionId: item?.commandName ? item.id : undefined,
+            platformEvent: eventModule.name,
+          },
           "Discord event failed",
         );
       });
+      dependencies.pendingWork?.add(task);
+      void task.finally(() => dependencies.pendingWork?.delete(task));
     };
 
     if (eventModule.once) {
@@ -39,5 +63,8 @@ export async function loadEvents(client, dependencies = {}) {
     }
   }
 
-  logger.info({ count: eventFiles.length }, "Events loaded");
+  logger.info(
+    { event: "platform.events.loaded", count: eventFiles.length },
+    "Events loaded",
+  );
 }

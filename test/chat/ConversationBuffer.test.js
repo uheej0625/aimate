@@ -1,6 +1,6 @@
+import { testSession, begin, enqueue } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
 import { ConversationBuffer } from "../../src/chat/ConversationBuffer.js";
 
 test("ConversationBuffer tests", async (t) => {
@@ -19,10 +19,10 @@ test("ConversationBuffer tests", async (t) => {
     const buffer = new ConversationBuffer(
       mockChatFlow,
       mockConfigManager,
-      new ConversationSession(),
+      testSession(),
     );
     const request = createRequest("cli", "chan-1", "bot-1");
-    await buffer.add(request);
+    await enqueue(buffer, request);
 
     assert.strictEqual(executedRequest, null, "Should not execute immediately");
 
@@ -34,7 +34,7 @@ test("ConversationBuffer tests", async (t) => {
     });
     assert.equal(
       buffer.conversationSession.isCurrent(
-        buffer.getKey(request.channelPort),
+        buffer.conversationSession.key(request.channelPort),
         executedRequest.turnId,
       ),
       true,
@@ -52,12 +52,12 @@ test("ConversationBuffer tests", async (t) => {
     const buffer = new ConversationBuffer(
       mockChatFlow,
       mockConfigManager,
-      new ConversationSession(),
+      testSession(),
     );
-    await buffer.add(createRequest("cli", "chan-2", "bot-1"));
+    await enqueue(buffer, createRequest("cli", "chan-2", "bot-1"));
 
     await new Promise((resolve) => setTimeout(resolve, 5));
-    await buffer.add(createRequest("cli", "chan-2", "bot-1")); // reset timer
+    await enqueue(buffer, createRequest("cli", "chan-2", "bot-1")); // reset timer
 
     await new Promise((resolve) => setTimeout(resolve, 30));
 
@@ -77,10 +77,10 @@ test("ConversationBuffer tests", async (t) => {
       const buffer = new ConversationBuffer(
         mockChatFlow,
         mockConfigManager,
-        new ConversationSession(),
+        testSession(),
       );
-      await buffer.add(createRequest("discord", "same-id", "discord-bot"));
-      await buffer.add(createRequest("cli", "same-id", "cli-bot"));
+      await enqueue(buffer, createRequest("discord", "same-id", "discord-bot"));
+      await enqueue(buffer, createRequest("cli", "same-id", "cli-bot"));
 
       await new Promise((resolve) => setTimeout(resolve, 30));
 
@@ -99,10 +99,10 @@ test("ConversationBuffer tests", async (t) => {
     const buffer = new ConversationBuffer(
       mockChatFlow,
       mockConfigManager,
-      new ConversationSession(),
+      testSession(),
     );
     const request = createRequest("cli", "chan-3", "bot-1");
-    await buffer.add(request);
+    await enqueue(buffer, request);
     assert.strictEqual(buffer.has(request.channelPort), true);
     assert.strictEqual(buffer.clear(request.channelPort), true);
     assert.strictEqual(buffer.has(request.channelPort), false);
@@ -112,6 +112,45 @@ test("ConversationBuffer tests", async (t) => {
 
     assert.strictEqual(executed, false, "Should not execute if cleared");
   });
+});
+
+test("clearAll settles buffered turns without clearing unrelated sessions", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 100;
+  const session = testSession({
+    now: () => now,
+    watchDuration: 50,
+  });
+  const execute = t.mock.fn();
+  const buffer = new ConversationBuffer(
+    { execute },
+    { get: () => 10 },
+    session,
+  );
+  const requests = [
+    createRequest("cli", "same-id", "bot"),
+    createRequest("discord", "same-id", "bot"),
+  ];
+  for (const request of requests) await enqueue(buffer, request);
+  const activeChannel = { platform: "cli", platformChannelId: "active" };
+  const activeTurn = await begin(session, activeChannel);
+  // A newer turn must not be settled by an older buffered request.
+  const newerKey = session.key(requests[1].channelPort);
+  const newerTurn = await begin(session, requests[1].channelPort);
+
+  buffer.clearAll();
+  buffer.clearAll();
+  t.mock.timers.tick(100);
+
+  assert.equal(execute.mock.callCount(), 0);
+  assert.equal(buffer.buffers.size, 0);
+  assert.equal(session.isCurrent(session.key(activeChannel), activeTurn), true);
+  assert.equal(session.isCurrent(newerKey, newerTurn), true);
+  const clearedKey = session.key(requests[0].channelPort);
+  assert.equal(session.decisionState(clearedKey).active, false);
+  assert.equal(session.isWatching(clearedKey), true);
+  now = 150;
+  assert.equal(session.isWatching(clearedKey), false);
 });
 
 function createRequest(platform, platformChannelId, botId) {

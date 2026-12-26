@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { CharacterContextBuilder } from "../../../src/character/CharacterContextBuilder.js";
 import { PromptComposer } from "../../../src/chat/context/PromptComposer.js";
 import { SequenceBuilder } from "../../../src/chat/context/SequenceBuilder.js";
-import { HistoryService } from "../../../src/messages/HistoryService.js";
+import { HistoryService } from "../../../src/chat/context/HistoryService.js";
 import { buildSystemContext } from "../../../src/utils/templateContext.js";
 
-function event(id, kind, content, extra = {}) {
+function observation(id, kind, content, extra = {}) {
   return {
     id,
     messageId: id,
@@ -17,9 +17,8 @@ function event(id, kind, content, extra = {}) {
     previousContent: null,
     authorPlatformId: kind === "SENT" ? "bot" : "user",
     isBot: kind === "SENT",
-    observedAt: new Date(
-      `2026-09-24T10:00:${String(id).padStart(2, "0")}.123Z`,
-    ),
+    sentAt: new Date(`2026-09-24T10:00:${String(id).padStart(2, "0")}.123Z`),
+    observedAt: new Date("2026-11-01T00:00:00Z"),
     ...extra,
   };
 }
@@ -52,10 +51,10 @@ async function harness({
   const sequence = await builder.loadSequence("minimal");
   return {
     characterBuilds: () => characterBuilds,
-    compose: async (events, referenceDate, fromExclusive = 0) => {
+    compose: async (observations, referenceDate, fromExclusive = 0) => {
       const history = new HistoryService(
         {
-          snapshot: async () => ({ events, fromExclusive }),
+          snapshot: async () => ({ observations, fromExclusive }),
         },
         { findGenerationInputsByIds: async () => new Map() },
       );
@@ -72,29 +71,29 @@ async function harness({
 
 test("all observations retain roles, order and timestamps across response boundaries", async () => {
   const h = await harness();
-  const events = Array.from({ length: 25 }, (_, i) =>
-    event(i + 1, "READ", `message ${i + 1}`),
+  const observations = Array.from({ length: 25 }, (_, i) =>
+    observation(i + 1, "READ", `message ${i + 1}`),
   );
-  events.push(event(26, "SENT", "first reply"));
-  events.push(event(27, "READ", "same"));
-  events.push(
-    event(28, "EDIT", "same", { messageId: 27, previousContent: "same" }),
+  observations.push(observation(26, "SENT", "first reply"));
+  observations.push(observation(27, "READ", "same"));
+  observations.push(
+    observation(28, "EDIT", "same", { messageId: 27, previousContent: "same" }),
   );
-  events.push(event(29, "DELETE", "same", { messageId: 27 }));
-  events.push(
-    event(30, "READ", "historical bot", {
+  observations.push(observation(29, "DELETE", "same", { messageId: 27 }));
+  observations.push(
+    observation(30, "READ", "historical bot", {
       source: "HISTORY",
       authorPlatformId: "bot",
       isBot: true,
     }),
   );
   const date = new Date("2026-09-24T13:40:00.999Z");
-  const first = await h.compose(events, date);
+  const first = await h.compose(observations, date);
   assert.equal(h.characterBuilds(), 1);
   assert.equal(first.context.length, 32);
   assert.deepEqual(first.context[1], {
     role: "user",
-    content: "[2026년 9월 24일 목요일 PM 7:00]\nmessage 1",
+    content: "--- 2026년 9월 24일 ---\n[19:00]\nmessage 1",
   });
   assert.equal(first.context[2].content, "message 2");
   assert.equal(first.context[26].role, "assistant");
@@ -107,15 +106,19 @@ test("all observations retain roles, order and timestamps across response bounda
   assert.match(first.context[30].content, /삭제 목격/);
   assert.match(first.context[31].content, /과거 내역/);
 
-  const later = await h.compose(events, new Date("2026-09-24T13:40:01Z"), 30);
+  const later = await h.compose(
+    observations,
+    new Date("2026-09-24T13:40:01Z"),
+    30,
+  );
   assert.equal(first.systemInstruction, later.systemInstruction);
   assert.deepEqual(first.context.slice(0, 27), later.context.slice(0, 27));
   assert.notEqual(first.context[27].content, later.context[27].content);
   assert.deepEqual(first.context.slice(28), later.context.slice(28));
 
-  events.push(event(31, "SENT", "next reply"));
-  events.push(event(32, "READ", "new input"));
-  const next = await h.compose(events, date, 30);
+  observations.push(observation(31, "SENT", "next reply"));
+  observations.push(observation(32, "READ", "new input"));
+  const next = await h.compose(observations, date, 30);
   assert.deepEqual(first.context.slice(0, 27), next.context.slice(0, 27));
   assert.deepEqual(first.context.slice(28), next.context.slice(27, 31));
   assert.equal(next.context[31].role, "assistant");
@@ -136,19 +139,25 @@ test("fixed message references retain numbers across edits, deletion and late hi
   const h = await harness();
   const result = await h.compose(
     [
-      event(1, "READ", "newer", { messageId: 501, channelMessageNo: 11 }),
-      event(2, "EDIT", "edited", {
+      observation(1, "READ", "newer", { messageId: 501, channelMessageNo: 11 }),
+      observation(2, "EDIT", "edited", {
         messageId: 501,
         channelMessageNo: 11,
         previousContent: "newer",
       }),
-      event(3, "DELETE", "edited", { messageId: 501, channelMessageNo: 11 }),
-      event(4, "READ", "older, discovered later", {
+      observation(3, "DELETE", "edited", {
+        messageId: 501,
+        channelMessageNo: 11,
+      }),
+      observation(4, "READ", "older, discovered later", {
         source: "HISTORY",
         messageId: 502,
         channelMessageNo: 12,
       }),
-      event(5, "SENT", "output", { messageId: 503, channelMessageNo: 13 }),
+      observation(5, "SENT", "output", {
+        messageId: 503,
+        channelMessageNo: 13,
+      }),
     ],
     new Date("2026-09-24T13:40:00Z"),
   );
@@ -159,84 +168,87 @@ test("fixed message references retain numbers across edits, deletion and late hi
     numbered.map((message) => message.content.match(/#(\d+) /)[1]),
     ["11", "11", "11", "12", "13"],
   );
-  assert.match(numbered[1].content, /^#11 \[수정 목격\]/);
-  assert.match(numbered[2].content, /^#11 \[삭제 목격\]/);
+  assert.match(numbered[1].content, /(?:^|\n)#11 \[수정 목격\]/);
+  assert.match(numbered[2].content, /(?:^|\n)#11 \[삭제 목격\]/);
   assert.equal(numbered.at(-1).role, "assistant");
 });
 
-test("time markers use five-minute gaps between events and survive delivery", async () => {
+test("send-time headers preserve target timestamps across edits and delivery", async () => {
   const h = await harness();
   const date = new Date("2026-09-24T13:40:00Z");
-  const events = [
-    event(1, "READ", "first", { observedAt: "2026-09-24T10:00:00Z" }),
-    event(2, "SENT", "reply", { observedAt: "2026-09-24T10:04:59.999Z" }),
-    event(3, "READ", "original", { observedAt: "2026-09-24T10:09:59.998Z" }),
-    event(4, "EDIT", "edited", {
+  const observations = [
+    observation(1, "READ", "first", { sentAt: "2026-09-24T10:00:00Z" }),
+    observation(2, "SENT", "reply", { sentAt: "2026-09-24T10:04:59.999Z" }),
+    observation(3, "READ", "original", { sentAt: "2026-09-24T10:09:59.998Z" }),
+    observation(4, "EDIT", "edited", {
       messageId: 3,
       previousContent: "original",
-      observedAt: "2026-09-24T10:09:59.999Z",
+      sentAt: "2026-09-24T10:09:59.998Z",
     }),
-    event(5, "DELETE", "edited", {
+    observation(5, "DELETE", "edited", {
       messageId: 3,
-      observedAt: "2026-09-24T10:14:59.999Z",
+      sentAt: "2026-09-24T10:09:59.998Z",
     }),
-    event(6, "READ", "old bot message", {
+    observation(6, "READ", "old bot message", {
       source: "HISTORY",
       authorPlatformId: "bot",
       isBot: true,
-      observedAt: "2026-09-24T10:15:00Z",
+      sentAt: "2026-09-24T10:15:00Z",
     }),
-    event(7, "READ", "back", { observedAt: "2026-09-24T11:00:00Z" }),
+    observation(7, "READ", "back", { sentAt: "2026-09-24T11:00:00Z" }),
   ];
-  const first = await h.compose(events, date);
+  const first = await h.compose(observations, date);
   assert.equal(
     first.context[1].content,
-    "[2026년 9월 24일 목요일 PM 7:00]\nfirst",
+    "--- 2026년 9월 24일 ---\n[19:00]\nfirst",
   );
   assert.equal(first.context[2].content, "reply");
   assert.match(first.context[3].content, /## Current Time/);
-  assert.equal(first.context[4].content, "original");
+  assert.equal(first.context[4].content, "[19:09]\noriginal");
   assert.equal(
     first.context[5].content,
-    '[수정 목격]\n이전에 읽은 내용: "original"\n현재 내용: "edited"',
+    '[19:09]\n[수정 목격]\n이전에 읽은 내용: "original"\n현재 내용: "edited"',
   );
   assert.equal(
     first.context[6].content,
-    '[2026년 9월 24일 목요일 PM 7:14]\n[삭제 목격]\n이전에 읽은 내용: "edited"\n삭제 실행자와 이유는 알 수 없음.',
+    '[19:09]\n[삭제 목격]\n이전에 읽은 내용: "edited"\n삭제 실행자와 이유는 알 수 없음.',
   );
   assert.deepEqual(first.context[7], {
     role: "user",
-    content: "[현재 과거 내역에서 읽은 메시지]\nold bot message",
+    content: "[19:15]\n[현재 과거 내역에서 읽은 메시지]\nold bot message",
   });
-  assert.equal(
-    first.context[8].content,
-    "[2026년 9월 24일 목요일 PM 8:00]\nback",
-  );
+  assert.equal(first.context[8].content, "[20:00]\nback");
 
-  events.push(
-    event(8, "SENT", "welcome back", {
-      observedAt: "2026-09-24T11:00:01Z",
+  observations.push(
+    observation(8, "SENT", "welcome back", {
+      sentAt: "2026-09-24T11:00:01Z",
     }),
   );
-  events.push(event(9, "READ", "next", { observedAt: "2026-09-24T11:00:02Z" }));
-  const next = await h.compose(events, new Date("2026-09-24T13:41:00Z"), 8);
+  observations.push(
+    observation(9, "READ", "next", { sentAt: "2026-09-24T11:00:02Z" }),
+  );
+  const next = await h.compose(
+    observations,
+    new Date("2026-09-24T13:41:00Z"),
+    8,
+  );
   assert.deepEqual(next.context.slice(1, 8), [
     ...first.context.slice(1, 3),
     ...first.context.slice(4),
   ]);
   assert.equal(next.context[8].content, "welcome back");
   assert.match(next.context[9].content, /## Current Time/);
-  assert.equal(next.context[10].content, "next");
+  assert.equal(next.context[10].content, "[20:00]\nnext");
 });
 
-test("missing observation times are not inferred", async () => {
+test("missing send times are not inferred from known observation times", async () => {
   const h = await harness();
   const result = await h.compose(
     [
-      event(1, "READ", "unknown", { observedAt: null }),
-      event(2, "READ", "known", { observedAt: "2026-09-24T10:00:00Z" }),
-      event(3, "READ", "unknown again", { observedAt: null }),
-      event(4, "READ", "known again", { observedAt: "2026-09-24T10:00:01Z" }),
+      observation(1, "READ", "unknown", { sentAt: null }),
+      observation(2, "READ", "known", { sentAt: "2026-09-24T10:00:00Z" }),
+      observation(3, "READ", "unknown again", { sentAt: null }),
+      observation(4, "READ", "known again", { sentAt: "2026-09-24T10:00:01Z" }),
     ],
     new Date("2026-09-24T13:40:00Z"),
   );
@@ -244,45 +256,45 @@ test("missing observation times are not inferred", async () => {
     result.context.slice(2).map((item) => item.content),
     [
       "unknown",
-      "[2026년 9월 24일 목요일 PM 7:00]\nknown",
+      "--- 2026년 9월 24일 ---\n[19:00]\nknown",
       "unknown again",
-      "[2026년 9월 24일 목요일 PM 7:00]\nknown again",
+      "[19:00]\nknown again",
     ],
   );
 });
 
-test("observation times follow the character timezone and app language", async (t) => {
+test("send times follow the character timezone and app language", async (t) => {
   const cases = [
     {
       timezone: "Asia/Seoul",
       date: "2026-09-29T00:00:00Z",
-      expected: "2026년 9월 29일 화요일 AM 9:00",
+      expected: "--- 2026년 9월 29일 ---\n[09:00]",
     },
     {
       timezone: "UTC",
       date: "2026-09-29T00:00:00Z",
-      expected: "2026년 9월 29일 화요일 AM 12:00",
+      expected: "--- 2026년 9월 29일 ---\n[00:00]",
     },
     {
       timezone: "America/New_York",
       date: "2026-09-29T00:00:00Z",
-      expected: "2026년 9월 28일 월요일 PM 8:00",
+      expected: "--- 2026년 9월 28일 ---\n[20:00]",
     },
     {
       timezone: "America/New_York",
       date: "2026-01-29T00:00:00Z",
-      expected: "2026년 1월 28일 수요일 PM 7:00",
+      expected: "--- 2026년 1월 28일 ---\n[19:00]",
     },
     {
       timezone: "Asia/Kathmandu",
       date: "2026-09-29T00:00:00Z",
-      expected: "2026년 9월 29일 화요일 AM 5:45",
+      expected: "--- 2026년 9월 29일 ---\n[05:45]",
     },
     {
       timezone: "America/New_York",
       language: "en-US",
       date: "2026-09-29T00:00:00Z",
-      expected: "Monday, September 28, 2026 at 8:00 PM",
+      expected: "--- September 28, 2026 ---\n[20:00]",
     },
   ];
   for (const { timezone, language = "ko-KR", date, expected } of cases) {
@@ -293,27 +305,27 @@ test("observation times follow the character timezone and app language", async (
         language,
       });
       const result = await h.compose(
-        [event(1, "READ", "hello", { observedAt: date })],
+        [observation(1, "READ", "hello", { sentAt: date })],
         new Date("2026-09-30T00:00:00Z"),
       );
-      assert.equal(result.context.at(-1).content, `[${expected}]\nhello`);
+      assert.equal(result.context.at(-1).content, `${expected}\nhello`);
     });
   }
 });
 
-test("character timezone overrides the app timezone for observations and current time", async () => {
+test("character timezone overrides the app timezone for send times and current time", async () => {
   const h = await harness({
     timezone: "UTC",
     characterTimezone: "America/New_York",
   });
   const result = await h.compose(
-    [event(1, "READ", "hello", { observedAt: "2026-09-29T00:00:00Z" })],
+    [observation(1, "READ", "hello", { sentAt: "2026-09-29T00:00:00Z" })],
     new Date("2026-09-29T00:00:00Z"),
   );
 
   assert.equal(
     result.context.at(-1).content,
-    "[2026년 9월 28일 월요일 PM 8:00]\nhello",
+    "--- 2026년 9월 28일 ---\n[20:00]\nhello",
   );
   assert.match(
     result.context.find((item) => item.content.includes("## Current Time"))
@@ -325,11 +337,14 @@ test("character timezone overrides the app timezone for observations and current
 test("first response puts all observations after instructions and an empty tail adds nothing", async () => {
   const h = await harness();
   const date = new Date("2026-09-24T00:00:00Z");
-  const read = event(1, "READ", "first");
+  const read = observation(1, "READ", "first");
   const first = await h.compose([read], date);
   assert.match(first.context[1].content, /## Current Time/);
   assert.match(first.context[2].content, /first$/);
-  const delivered = await h.compose([read, event(2, "SENT", "reply")], date);
+  const delivered = await h.compose(
+    [read, observation(2, "SENT", "reply")],
+    date,
+  );
   assert.equal(delivered.context.length, 4);
   assert.deepEqual(delivered.context[1], first.context[2]);
   assert.equal(delivered.context[2].role, "assistant");
@@ -359,5 +374,35 @@ test("current time uses actual timezone offsets, seconds and local calendar fiel
     buildSystemContext(new Date("2026-01-24T23:40:00Z"), "America/New_York").now
       .raw,
     "2026-01-24T18:40:00-05:00",
+  );
+});
+
+test("a history slice retains unhandled input preceding a confirmed chunk and hides unrelated history", async () => {
+  const builder = new SequenceBuilder({
+    buildContext: async () => ({ system: { now: { timezone: "Asia/Seoul" } } }),
+  });
+  const row = (observationId) => ({
+    role: "user",
+    content: "item " + observationId,
+    observationId,
+  });
+  const options = {
+    promptName: "minimal",
+    historyMessages: [row(1), row(2), row(3)],
+    pendingMessages: [row(4)],
+    inputObservationIds: [2, 4],
+  };
+  const result = await builder.build(
+    [{ type: "history", slice: [-1] }, { type: "pending" }],
+    options,
+  );
+  assert.deepEqual(
+    result.context.map((m) => m.content),
+    ["item 2", "item 3", "item 4"],
+  );
+  assert.ok(!result.selectedIds.has(1));
+  await assert.rejects(
+    builder.build([{ type: "history" }], options),
+    /omits unhandled/,
   );
 });

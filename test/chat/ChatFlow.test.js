@@ -1,10 +1,10 @@
+import { testSession, issue } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
 import { ChatFlow } from "../../src/chat/ChatFlow.js";
 import { AppEvents, EventBus } from "../../src/core/EventBus.js";
-import { ChatGenerationFailureHandler } from "../../src/chat/ChatGenerationFailureHandler.js";
-import { ChatGenerationAbortRegistry } from "../../src/chat/ChatGenerationAbortRegistry.js";
+import { ChatGenerationFailureHandler } from "../../src/chat/generation/ChatGenerationFailureHandler.js";
+import { ChatGenerationAbortRegistry } from "../../src/chat/generation/ChatGenerationAbortRegistry.js";
 import { prisma } from "../../src/database/client.js";
 
 test("ChatFlow tests", async (t) => {
@@ -62,7 +62,6 @@ test("ChatFlow tests", async (t) => {
     eventBus = new EventBus(),
     failureHandler = new ChatGenerationFailureHandler(
       generationLifecycle,
-      messageSender,
       eventBus,
     ),
     generationAbortRegistry = new ChatGenerationAbortRegistry(),
@@ -75,8 +74,10 @@ test("ChatFlow tests", async (t) => {
       generationLifecycle,
       failureHandler,
       eventBus,
-      generationAbortRegistry,
-      conversationSession: new ConversationSession(),
+      conversationSession: testSession({
+        generationAbortRegistry,
+        generationLifecycle,
+      }),
     });
   }
 
@@ -87,7 +88,7 @@ test("ChatFlow tests", async (t) => {
       let startedWith = null;
       const latestChannelRecord = {
         ...baseChannelRecord,
-        scope: "server",
+        lastMessageNo: 42,
       };
       const channelRepository = {
         findById: async (internalChannelId) => {
@@ -108,10 +109,49 @@ test("ChatFlow tests", async (t) => {
         generationLifecycle,
       });
 
-      await chatFlow.execute(createRequest());
+      await execute(chatFlow, createRequest());
 
       assert.strictEqual(requestedId, "channel-123");
       assert.strictEqual(startedWith, latestChannelRecord);
+    },
+  );
+
+  await t.test(
+    "startup failures retain the created generation and settle the turn",
+    async () => {
+      const error = new Error("abort registration failed");
+      let failure;
+      let unregistered;
+      const chatFlow = createChatFlow({
+        generationAbortRegistry: {
+          abortChannel() {},
+          register() {
+            throw error;
+          },
+          unregister: (...args) => {
+            unregistered = args;
+          },
+        },
+        failureHandler: {
+          handle: async (details) => {
+            failure = details;
+          },
+        },
+      });
+      const request = createRequest();
+
+      await execute(chatFlow, request);
+
+      assert.strictEqual(failure.error, error);
+      assert.strictEqual(failure.generation.id, "gen-123");
+      assert.strictEqual(failure.channelRecord, baseChannelRecord);
+      assert.deepStrictEqual(unregistered, ["channel-123", "gen-123"]);
+      const key = chatFlow.conversationSession.key(request.channelPort);
+      assert.equal(
+        chatFlow.conversationSession.decisionState(key).active,
+        false,
+      );
+      assert.equal(chatFlow.tasks.size, 0);
     },
   );
 
@@ -159,7 +199,7 @@ test("ChatFlow tests", async (t) => {
         generationAbortRegistry: registry,
       });
 
-      await chatFlow.execute(createRequest());
+      await execute(chatFlow, createRequest());
 
       assert.deepStrictEqual(cancelled, ["gen-123"]);
       assert.strictEqual(failureHandled, false);
@@ -185,7 +225,7 @@ test("ChatFlow tests", async (t) => {
       };
       const chatFlow = createChatFlow({ generationLifecycle, eventBus });
 
-      await chatFlow.execute(createRequest());
+      await execute(chatFlow, createRequest());
 
       assert.strictEqual(completed, false);
       assert.strictEqual(cancelled, true);
@@ -205,7 +245,7 @@ test("ChatFlow tests", async (t) => {
       };
       const chatFlow = createChatFlow({ messageSender });
 
-      await chatFlow.execute(createRequest());
+      await execute(chatFlow, createRequest());
 
       assert.strictEqual(sentMessage, "Hello explorer!");
     },
@@ -227,7 +267,7 @@ test("ChatFlow tests", async (t) => {
 
     const chatFlow = createChatFlow({ generationLifecycle, messageSender });
 
-    await chatFlow.execute(createRequest());
+    await execute(chatFlow, createRequest());
 
     assert.strictEqual(
       sendCalled,
@@ -261,7 +301,7 @@ test("ChatFlow tests", async (t) => {
         eventBus,
       });
 
-      await chatFlow.execute(createRequest());
+      await execute(chatFlow, createRequest());
 
       assert.strictEqual(generateCalled, false);
       assert.strictEqual(cancellationReason, "cancelled_before_input_record");
@@ -296,7 +336,7 @@ test("ChatFlow tests", async (t) => {
         messageSender,
       });
 
-      await chatFlow.execute(createRequest());
+      await execute(chatFlow, createRequest());
 
       assert.strictEqual(generated, true);
       assert.strictEqual(sendCalled, false);
@@ -315,40 +355,43 @@ test("ChatFlow tests", async (t) => {
 
       const chatFlow = createChatFlow({ chatGenerator });
 
-      await assert.doesNotReject(chatFlow.execute(createRequest()));
+      await assert.doesNotReject(execute(chatFlow, createRequest()));
     },
   );
 
-  await t.test("execute should report rate-limit errors without retrying", async () => {
-    const eventBus = new EventBus();
-    let fallbackMessageSent = false;
+  await t.test(
+    "execute should report rate-limit errors without retrying",
+    async () => {
+      const eventBus = new EventBus();
+      let fallbackMessageSent = false;
 
-    const chatGenerator = {
-      ...baseChatGenerator,
-      generate: async () => {
-        const error = new Error("overloaded");
-        error.status = 429;
-        throw error;
-      },
-    };
+      const chatGenerator = {
+        ...baseChatGenerator,
+        generate: async () => {
+          const error = new Error("overloaded");
+          error.status = 429;
+          throw error;
+        },
+      };
 
-    const messageSender = {
-      send: async () => {
-        fallbackMessageSent = true;
-        return true;
-      },
-    };
+      const messageSender = {
+        send: async () => {
+          fallbackMessageSent = true;
+          return true;
+        },
+      };
 
-    const chatFlow = createChatFlow({
-      chatGenerator,
-      messageSender,
-      eventBus,
-    });
+      const chatFlow = createChatFlow({
+        chatGenerator,
+        messageSender,
+        eventBus,
+      });
 
-    await chatFlow.execute(createRequest());
+      await execute(chatFlow, createRequest());
 
-    assert.strictEqual(fallbackMessageSent, true);
-  });
+      assert.strictEqual(fallbackMessageSent, false);
+    },
+  );
 });
 
 function createRequest() {
@@ -357,4 +400,8 @@ function createRequest() {
     internalChannelId: "channel-123",
     botId: "bot-1",
   };
+}
+
+async function execute(flow, input) {
+  return flow.execute(await issue(flow.conversationSession, input));
 }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert";
-import { ChatGenerationLifecycle } from "../../src/chat/ChatGenerationLifecycle.js";
+import { ChatGenerationLifecycle } from "../../src/chat/generation/ChatGenerationLifecycle.js";
 
 test("ChatGenerationLifecycle records chat input messages", async () => {
   let recordedInput = null;
@@ -23,7 +23,7 @@ test("ChatGenerationLifecycle records chat input messages", async () => {
     {
       inputMessages: ["hello", "again"],
       messageIds: [1, 2],
-      eventSnapshot: undefined,
+      observationSnapshot: undefined,
     },
   ]);
 });
@@ -49,6 +49,8 @@ test("ChatGenerationLifecycle keeps PROCESSING until output is recorded", async 
   });
 
   assert.deepStrictEqual(result, { shouldProceed: true });
+  const generatedAt = calls[0][3].metadata.timings.generatedAt;
+  assert.ok(Number.isFinite(Date.parse(generatedAt)));
   assert.deepStrictEqual(calls, [
     [
       7,
@@ -58,6 +60,7 @@ test("ChatGenerationLifecycle keeps PROCESSING until output is recorded", async 
         output: '["hello"]',
         apiRequest: "request",
         apiResponse: "response",
+        metadata: { timings: { generatedAt } },
       },
     ],
   ]);
@@ -77,6 +80,26 @@ test("ChatGenerationLifecycle cancels active chat generations for a channel", as
 
   assert.strictEqual(await lifecycle.cancelActiveForChannel("channel-1"), 2);
   assert.deepStrictEqual(calls, [["channel-1", "CHAT"]]);
+});
+
+test("ChatGenerationLifecycle completes without inventing a delivery timestamp", async () => {
+  const calls = [];
+  const lifecycle = new ChatGenerationLifecycle(
+    {
+      completeChat: async (...args) => {
+        calls.push(args);
+        return true;
+      },
+    },
+    {},
+  );
+  const sentAt = new Date("2026-10-13T01:00:00Z");
+  await lifecycle.complete(7);
+  await lifecycle.complete(8, sentAt);
+  assert.deepStrictEqual(calls, [
+    [7, null],
+    [8, sentAt],
+  ]);
 });
 
 test("ChatGenerationLifecycle does not overwrite cancelled generations", async () => {

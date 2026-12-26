@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ChannelType } from "discord.js";
 import {
   adaptChannel,
   adaptIncomingMessage,
@@ -17,7 +18,9 @@ test("Discord adapter returns a platform-neutral incoming message", () => {
     platformChannelId: "channel-1",
     platformServerId: "server-1",
     content: "hello",
+    sentAt: raw.createdAt,
     editedAt: null,
+    attachments: [],
     author: {
       platformUserId: "user-1",
       handle: "user",
@@ -63,7 +66,9 @@ test("Discord channel port sends and normalizes the returned message", async () 
     platformChannelId: "channel-1",
     platformServerId: "server-1",
     content: "reply",
+    sentAt: new Date("2026-10-30T10:00:00Z"),
     editedAt: null,
+    attachments: [],
     author: {
       platformUserId: "bot-1",
       handle: "bot",
@@ -73,11 +78,44 @@ test("Discord channel port sends and normalizes the returned message", async () 
   });
 });
 
+test("Discord marks only one-to-one DMs as direct conversations", () => {
+  for (const [type, isDirect] of [
+    [ChannelType.DM, true],
+    [ChannelType.GroupDM, false],
+    [ChannelType.GuildText, false],
+  ]) {
+    assert.equal(adaptChannel({ id: "channel-1", type }).isDirect, isDirect);
+  }
+});
+
 test("adaptMessageData does not retain Discord runtime objects", () => {
   const message = adaptMessageData(createDiscordMessage());
 
   assert.equal("client" in message, false);
   assert.equal("channel" in message, false);
+});
+
+test("Discord preserves mention and reply identities for decision context", async () => {
+  const raw = createDiscordMessage({
+    reference: { messageId: "original" },
+    mentions: { users: new Map([["bot-1", {}]]) },
+  });
+  const message = adaptMessageData(raw);
+  assert.equal(message.replyToMessageId, "original");
+  assert.deepEqual(message.mentionedUserIds, ["bot-1"]);
+  const port = adaptChannel({
+    id: "channel-1",
+    messages: {
+      fetch: async (options) => {
+        assert.deepEqual(options, { message: "original", force: true });
+        return createDiscordMessage({
+          id: "original",
+          content: "reply target",
+        });
+      },
+    },
+  });
+  assert.equal((await port.readMessage("original")).content, "reply target");
 });
 
 test("Discord deletion adapter keeps only IDs and channel context", () => {
@@ -110,6 +148,7 @@ function createDiscordMessage(overrides = {}) {
     channelId: "channel-1",
     guildId: "server-1",
     content: "hello",
+    createdAt: new Date("2026-10-30T10:00:00Z"),
     editedAt: null,
     author: {
       id: "user-1",
@@ -142,6 +181,24 @@ test("Discord replies require an existing target and normalize confirmed deliver
   assert.equal(message.content, "reply");
 });
 
+test("Discord converts platform-neutral files at its SDK boundary", async () => {
+  let payload;
+  const channel = adaptChannel({
+    id: "channel-1",
+    send: async (value) => {
+      payload = value;
+      return createDiscordMessage();
+    },
+  });
+  await channel.send({
+    content: "photo",
+    files: [{ path: "photo.png", name: "portrait.png" }],
+  });
+  assert.deepEqual(payload.files, [
+    { attachment: "photo.png", name: "portrait.png" },
+  ]);
+});
+
 test("Discord reactions fetch the current target and respect cancellation before reacting", async () => {
   let received;
   const emojis = [];
@@ -163,4 +220,43 @@ test("Discord reactions fetch the current target and respect cancellation before
     /abort/i,
   );
   assert.deepEqual(emojis, ["👍"]);
+});
+
+test("Discord history fetches fresh authorized account data in chronological order with attachments", async () => {
+  let options;
+  const older = createDiscordMessage({ id: "older" });
+  const newer = createDiscordMessage({
+    id: "newer",
+    attachments: new Map([
+      [
+        "file",
+        {
+          id: "file",
+          name: "photo.png",
+          url: "https://example.invalid/photo.png",
+          contentType: "image/png",
+        },
+      ],
+    ]),
+  });
+  const port = adaptChannel({
+    id: "channel-1",
+    messages: {
+      fetch: async (value) => {
+        options = value;
+        return new Map([
+          ["newer", newer],
+          ["older", older],
+        ]);
+      },
+    },
+  });
+  const history = await port.readHistory({ limit: 50, before: "trigger" });
+  assert.deepEqual(options, { limit: 50, before: "trigger", cache: false });
+  assert.deepEqual(
+    history.map((message) => message.platformMessageId),
+    ["older", "newer"],
+  );
+  assert.equal(history[1].attachments[0].name, "photo.png");
+  assert.equal("client" in history[1], false);
 });
