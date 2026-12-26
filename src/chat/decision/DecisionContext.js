@@ -20,9 +20,14 @@ function fittingPrefix(text, fits) {
 }
 
 export class DecisionContext {
-  constructor(eventRepository, settings, conversationPolicy, display = {}) {
+  constructor(
+    observationRepository,
+    settings,
+    conversationPolicy,
+    display = {},
+  ) {
     Object.assign(this, {
-      eventRepository,
+      observationRepository,
       settings,
       conversationPolicy,
       display,
@@ -37,34 +42,37 @@ export class DecisionContext {
           .filter(Boolean),
       ),
     ];
-    const { events, lastSentId } = await this.eventRepository.decisionContext(
-      request.internalChannelId,
-      request.botId,
-      this.settings.maxContextMessages,
-      pendingReplyIds,
-    );
+    const { observations, lastSentId } =
+      await this.observationRepository.decisionContext(
+        request.internalChannelId,
+        request.botId,
+        this.settings.maxContextMessages,
+        pendingReplyIds,
+      );
     signal.throwIfAborted();
-    const observedIds = new Set(events.map((event) => event.platformMessageId));
+    const observedIds = new Set(
+      observations.map((observation) => observation.platformMessageId),
+    );
     const targets = await this.readTargets(
       request.channelPort,
       pendingReplyIds.filter((id) => !observedIds.has(id)),
       signal,
     );
     signal.throwIfAborted();
-    const observations = [...targets, ...events];
+    const rowsWithTargets = [...targets, ...observations];
     const refs = new Map();
-    for (const event of events) {
+    for (const observation of observations) {
       const target = batch.metadata.get(
-        event.platformMessageId,
+        observation.platformMessageId,
       )?.replyToMessageId;
       if (target && !refs.has(target)) refs.set(target, refs.size + 1);
     }
     const resolver = new ParticipantResolver([
       { id: request.botId, displayName: "봇" },
-      ...observations.map((event) => ({
-        id: event.authorPlatformId,
-        displayName: event.authorDisplayName,
-        handle: event.authorHandle,
+      ...rowsWithTargets.map((observation) => ({
+        id: observation.authorPlatformId,
+        displayName: observation.authorDisplayName,
+        handle: observation.authorHandle,
       })),
     ]);
     const formatter = new ObservationFormatter({
@@ -73,7 +81,9 @@ export class DecisionContext {
       showNames: Boolean(request.channelRecord?.serverId),
       resolver,
     });
-    const lastSent = events.find((event) => event.id === lastSentId);
+    const lastSent = observations.find(
+      (observation) => observation.id === lastSentId,
+    );
     const budget = this.settings.maxContextTokens;
     const description = (text) =>
       fittingPrefix(
@@ -93,27 +103,27 @@ export class DecisionContext {
       omittedMessages: batch.omitted,
       messages: [],
     };
-    const rows = observations.map((event) => {
-      const id = event.platformMessageId;
-      const metadata = event.id ? batch.metadata.get(id) : undefined;
+    const rows = rowsWithTargets.map((observation) => {
+      const id = observation.platformMessageId;
+      const metadata = observation.id ? batch.metadata.get(id) : undefined;
       const isNew =
-        event.source === "LIVE" &&
-        event.id > batch.throughEventId &&
+        observation.source === "LIVE" &&
+        observation.id > batch.throughObservationId &&
         batch.ids.has(id);
       const tags = [];
       if (isNew) tags.push("새 입력");
       if (
-        event.id > 0 &&
+        observation.id > 0 &&
         assistant.active &&
-        event.id <= assistant.inputThroughEventId
+        observation.id <= assistant.inputThroughObservationId
       )
         tags.push("현재 답변에 포함");
-      if (event.source === "HISTORY") tags.push("과거 조회");
-      if (event.kind === "EDIT") tags.push("수정");
-      if (event.kind === "DELETE") tags.push("삭제");
-      if (event.snapshotAttachmentsJson || event.hasAttachments)
+      if (observation.source === "HISTORY") tags.push("과거 조회");
+      if (observation.kind === "EDIT") tags.push("수정");
+      if (observation.kind === "DELETE") tags.push("삭제");
+      if (observation.snapshotAttachmentsJson || observation.hasAttachments)
         tags.push("첨부");
-      const raw = event.snapshotContent ?? "";
+      const raw = observation.snapshotContent ?? "";
       const mentionsBot =
         metadata?.mentionedUserIds?.includes(request.botId) ||
         raw.includes(`<@${request.botId}>`) ||
@@ -123,12 +133,12 @@ export class DecisionContext {
       if (tags.length) details.tags = tags;
       if (metadata?.replyToMessageId)
         details.replyTo = `#${refs.get(metadata.replyToMessageId)}`;
-      if (event.kind === "EDIT" && event.previousContent != null)
+      if (observation.kind === "EDIT" && observation.previousContent != null)
         details.previousContent = resolver.replaceMentions(
-          event.previousContent,
+          observation.previousContent,
         );
       return {
-        ...event,
+        ...observation,
         channelMessageNo: refs.get(id),
         content: resolver.replaceMentions(raw),
         details,
@@ -195,9 +205,9 @@ export class DecisionContext {
       });
     return {
       state,
-      throughEventId: Math.max(
-        batch.throughEventId,
-        ...events.map((event) => event.id),
+      throughObservationId: Math.max(
+        batch.throughObservationId,
+        ...observations.map((observation) => observation.id),
       ),
     };
   }

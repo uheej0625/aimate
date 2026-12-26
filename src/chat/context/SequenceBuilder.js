@@ -42,14 +42,15 @@ export class SequenceBuilder {
   /**
    * sequence.js 명세에 따라 컨텍스트 배열을 조립한다.
    * @param {Array} sequenceDef
-   * @param {Object} options - { historyMessages, pendingMessages, botId, channelRecord, promptName, data, referenceDate }
-   * @returns {Promise<{ systemInstruction: string, context: Array }>}
+   * @param {Object} options - { historyMessages, pendingMessages, inputObservationIds, botId, channelRecord, promptName, data, referenceDate }
+   * @returns {Promise<{ systemInstruction: string, context: Array, participantResolver: Object, selectedIds: Set<number> }>}
    */
   async build(
     sequenceDef,
     {
       historyMessages = [],
       pendingMessages = [],
+      inputObservationIds = [],
       botId,
       channelRecord,
       promptName,
@@ -73,16 +74,11 @@ export class SequenceBuilder {
     };
     const { language = "ko-KR" } = renderOptions.context.config?.app ?? {};
     const timeZone = renderOptions.context.system?.now.timezone;
-    const selectHistory = (step) =>
-      Array.isArray(step.slice)
-        ? historyMessages.slice(...step.slice)
-        : historyMessages;
-    const selected = sequenceDef.flatMap((step) =>
-      step.type === "history"
-        ? selectHistory(step)
-        : step.type === "pending"
-          ? pendingMessages
-          : [],
+    const { selections, selectedIds, selected } = selectObservations(
+      sequenceDef,
+      historyMessages,
+      pendingMessages,
+      inputObservationIds,
     );
     const participantResolver = await this.participantService.prepare(
       channelRecord,
@@ -178,17 +174,8 @@ export class SequenceBuilder {
       } else if (step.type === "cache-point") {
         // Explicit no-op until a provider supports prompt caching metadata.
         continue;
-      } else if (step.type === "history") {
-        for (const msg of selectHistory(step)) {
-          context.push({
-            ...formatter.format(msg),
-            ...(msg.imageInputs?.length
-              ? { imageInputs: msg.imageInputs }
-              : {}),
-          });
-        }
-      } else if (step.type === "pending") {
-        for (const msg of pendingMessages) {
+      } else if (selections.has(step)) {
+        for (const msg of selections.get(step)) {
           context.push({
             ...formatter.format(msg),
             ...(msg.imageInputs?.length
@@ -201,7 +188,7 @@ export class SequenceBuilder {
       }
     }
 
-    return { systemInstruction, context, participantResolver };
+    return { systemInstruction, context, participantResolver, selectedIds };
   }
 
   resolvePromptDir(promptName) {
@@ -252,4 +239,53 @@ export class SequenceBuilder {
       );
     }
   }
+}
+
+function selectObservations(
+  sequenceDef,
+  historyMessages,
+  pendingMessages,
+  inputObservationIds,
+) {
+  // A confirmed chunk may put still-unhandled input in history. Keep it even
+  // when the pack slices history. Multiple slices must not duplicate it.
+  const selections = new Map();
+  for (const step of sequenceDef) {
+    if (step.type === "history")
+      selections.set(
+        step,
+        Array.isArray(step.slice)
+          ? historyMessages.slice(...step.slice)
+          : historyMessages,
+      );
+    if (step.type === "pending") selections.set(step, pendingMessages);
+  }
+  const required = new Set(inputObservationIds);
+  const selectedIds = new Set(
+    [...selections.values()].flat().map((row) => row.observationId),
+  );
+  const omitted = historyMessages.filter(
+    (row) =>
+      required.has(row.observationId) && !selectedIds.has(row.observationId),
+  );
+  if (omitted.length) {
+    const first =
+      sequenceDef.find((step) => step.type === "history") ??
+      sequenceDef.find((step) => step.type === "pending");
+    if (first) {
+      selections.set(
+        first,
+        [...omitted, ...selections.get(first)].sort(
+          (a, b) => a.observationId - b.observationId,
+        ),
+      );
+      for (const row of omitted) selectedIds.add(row.observationId);
+    }
+  }
+  if (inputObservationIds.some((id) => !selectedIds.has(id))) {
+    throw new Error(
+      "Chat prompt omits unhandled observations. Include a pending step.",
+    );
+  }
+  return { selections, selectedIds, selected: [...selections.values()].flat() };
 }

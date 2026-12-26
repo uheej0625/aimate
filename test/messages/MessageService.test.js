@@ -9,9 +9,9 @@ function createService({
   userRepository = {},
   platformAccountRepository = {},
   messageRepository = {},
-  eventRepository = {},
+  observationRepository = {},
 } = {}) {
-  const events = [];
+  const observations = [];
   const defaults = {
     transaction: async (callback) => await callback({}),
     findByPlatformIdInTransaction: async () => null,
@@ -20,17 +20,17 @@ function createService({
     findActiveByChannelInTransaction: async () => [],
     softDeleteByIdsInTransaction: async (_tx, ids) => ids.length,
   };
-  const eventDefaults = {
+  const observationDefaults = {
     findObservation: async () => null,
     findLatestForMessage: async () => null,
     create: async (_tx, data) => {
-      events.push(data);
+      observations.push(data);
       return data;
     },
   };
 
   return {
-    events,
+    observations,
     service: new MessageService(
       { create: async () => ({ id: "user-123" }), ...userRepository },
       {
@@ -41,7 +41,7 @@ function createService({
       { upsert: async (data) => ({ id: "channel-123", ...data }) },
       { upsert: async (data) => ({ id: "server-123", ...data }) },
       { ...defaults, ...messageRepository },
-      { ...eventDefaults, ...eventRepository },
+      { ...observationDefaults, ...observationRepository },
       { get: (key) => (key === "character" ? "fixture" : undefined) },
     ),
   };
@@ -107,7 +107,7 @@ test("saveMessage creates only missing users and refreshes the account through o
 
 test("MessageService saves a message and records its observed state", async () => {
   let savedData;
-  const { service, events } = createService({
+  const { service, observations } = createService({
     messageRepository: {
       upsertInTransaction: async (_tx, data) => {
         savedData = data;
@@ -129,7 +129,7 @@ test("MessageService saves a message and records its observed state", async () =
   assert.strictEqual(result.changed, true);
   assert.strictEqual(savedData.generationId, null);
   assert.strictEqual(savedData.sentAt, sentAt);
-  assert.deepStrictEqual(events, [
+  assert.deepStrictEqual(observations, [
     {
       characterId: "fixture",
       channelId: "channel-123",
@@ -149,7 +149,7 @@ test("MessageService saves a message and records its observed state", async () =
 });
 
 test("MessageService stores the current state of a first-seen edit without inventing an observation", async () => {
-  const { service, events } = createService();
+  const { service, observations } = createService();
 
   const result = await service.updateMessage(
     normalizedMessage({ platformMessageId: "missing", content: "edited" }),
@@ -157,7 +157,7 @@ test("MessageService stores the current state of a first-seen edit without inven
 
   assert.equal(result.changed, true);
   assert.equal(result.message.content, "edited");
-  assert.deepStrictEqual(events, []);
+  assert.deepStrictEqual(observations, []);
 });
 
 test("MessageService records an update with the post-update snapshot", async () => {
@@ -171,11 +171,11 @@ test("MessageService records an update with the post-update snapshot", async () 
     attachmentsJson: "[]",
     generationId: "generation-1",
   };
-  const { service, events } = createService({
+  const { service, observations } = createService({
     messageRepository: {
       findByPlatformIdInTransaction: async () => existing,
     },
-    eventRepository: {
+    observationRepository: {
       findLatestForMessage: async () => ({ generationId: "generation-1" }),
     },
   });
@@ -186,7 +186,7 @@ test("MessageService records an update with the post-update snapshot", async () 
   );
 
   assert.strictEqual(result.changed, true);
-  assert.deepStrictEqual(events, [
+  assert.deepStrictEqual(observations, [
     {
       characterId: "fixture",
       channelId: "channel-123",
@@ -206,7 +206,7 @@ test("MessageService records an update with the post-update snapshot", async () 
   ]);
 });
 
-test("MessageService soft deletes rows after recording delete events", async () => {
+test("MessageService soft deletes rows after recording delete observations", async () => {
   const messages = [
     {
       id: 1,
@@ -226,7 +226,7 @@ test("MessageService soft deletes rows after recording delete events", async () 
     },
   ];
   let deletedIds;
-  const { service, events } = createService({
+  const { service, observations } = createService({
     messageRepository: {
       findByPlatformIdsInTransaction: async () => messages,
       softDeleteByIdsInTransaction: async (_tx, ids) => {
@@ -248,7 +248,10 @@ test("MessageService soft deletes rows after recording delete events", async () 
   });
   assert.deepStrictEqual(deletedIds, [1, 2]);
   assert.deepStrictEqual(
-    events.map((event) => [event.kind, event.snapshotContent]),
+    observations.map((observation) => [
+      observation.kind,
+      observation.snapshotContent,
+    ]),
     [
       ["DELETE", null],
       ["DELETE", null],

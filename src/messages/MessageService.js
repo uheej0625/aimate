@@ -15,7 +15,7 @@ export class MessageService {
    * @param {import('../repositories/ChannelRepository.js').ChannelRepository} channelRepository
    * @param {import('../repositories/ServerRepository.js').ServerRepository} serverRepository
    * @param {import('../repositories/MessageRepository.js').MessageRepository} messageRepository
-   * @param {import('../repositories/EventRepository.js').EventRepository} eventRepository
+   * @param {import('../repositories/ObservationRepository.js').ObservationRepository} observationRepository
    * @param {import('../config/ConfigManager.js').default} configManager
    */
   constructor(
@@ -24,7 +24,7 @@ export class MessageService {
     channelRepository,
     serverRepository,
     messageRepository,
-    eventRepository,
+    observationRepository,
     configManager,
   ) {
     this.userRepository = userRepository;
@@ -32,7 +32,7 @@ export class MessageService {
     this.channelRepository = channelRepository;
     this.serverRepository = serverRepository;
     this.messageRepository = messageRepository;
-    this.eventRepository = eventRepository;
+    this.observationRepository = observationRepository;
     this.characterId = getRequiredCharacterId(configManager);
   }
 
@@ -235,9 +235,9 @@ export class MessageService {
       const observedMessages = [];
       if (observed) {
         for (const message of messages) {
-          const latest = await this.findLatestEvent(tx, message);
-          const event = await this.createEvent(tx, {
-            ...this.eventIdentity(message),
+          const latest = await this.findLatestObservation(tx, message);
+          const observation = await this.createObservation(tx, {
+            ...this.observationIdentity(message),
             kind: "DELETE",
             observationKey: "DELETE",
             // The latest database content may never have been seen.
@@ -247,7 +247,7 @@ export class MessageService {
             batchId,
             observedAt,
           });
-          if (event) observedMessages.push(message);
+          if (observation) observedMessages.push(message);
         }
       }
       const deletedCount =
@@ -336,7 +336,7 @@ export class MessageService {
         });
         changed = fillTombstone || existing.generationId !== data.generationId;
       }
-      let event = null;
+      let observation = null;
       if (observed) {
         let observationKey =
           source === "HISTORY" ? null : kind === "READ" ? "CREATE" : kind;
@@ -354,9 +354,9 @@ export class MessageService {
           observationKey = `EDIT:${revision}`;
         }
         const latest =
-          kind === "EDIT" ? await this.findLatestEvent(tx, saved) : null;
-        event = await this.createEvent(tx, {
-          ...this.eventIdentity(saved),
+          kind === "EDIT" ? await this.findLatestObservation(tx, saved) : null;
+        observation = await this.createObservation(tx, {
+          ...this.observationIdentity(saved),
           kind,
           source,
           observationKey,
@@ -371,11 +371,11 @@ export class MessageService {
           observedAt,
         });
       }
-      return { message: saved, changed, observedChanged: !!event };
+      return { message: saved, changed, observedChanged: !!observation };
     });
   }
 
-  eventIdentity(message) {
+  observationIdentity(message) {
     return {
       channelId: message.channelId,
       messageId: message.id,
@@ -384,28 +384,28 @@ export class MessageService {
     };
   }
 
-  async findLatestEvent(tx, { platform, platformId }) {
-    return await this.eventRepository.findLatestForMessage(tx, {
+  async findLatestObservation(tx, { platform, platformId }) {
+    return await this.observationRepository.findLatestForMessage(tx, {
       characterId: this.characterId,
       platform,
       platformMessageId: platformId,
     });
   }
 
-  async createEvent(tx, eventData) {
+  async createObservation(tx, observationData) {
     if (
-      eventData.observationKey &&
-      (await this.eventRepository.findObservation(tx, {
+      observationData.observationKey &&
+      (await this.observationRepository.findObservation(tx, {
         characterId: this.characterId,
-        platform: eventData.platform,
-        platformMessageId: eventData.platformMessageId,
-        observationKey: eventData.observationKey,
+        platform: observationData.platform,
+        platformMessageId: observationData.platformMessageId,
+        observationKey: observationData.observationKey,
       }))
     )
       return null;
-    return await this.eventRepository.create(tx, {
+    return await this.observationRepository.create(tx, {
       characterId: this.characterId,
-      ...eventData,
+      ...observationData,
     });
   }
 }

@@ -1,4 +1,4 @@
-/** Formats the selected event stream without changing its order or stored text. */
+/** Formats the selected observation stream without changing its order or stored text. */
 export class ObservationFormatter {
   constructor({ resolver, botId, showNames, timeZone, language = "ko-KR" }) {
     this.resolver = resolver;

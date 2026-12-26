@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { HistoryMessageFormatter } from "../../src/messages/HistoryMessageFormatter.js";
-import { HistoryService } from "../../src/messages/HistoryService.js";
+import { HistoryMessageFormatter } from "../../src/chat/context/HistoryMessageFormatter.js";
+import { HistoryService } from "../../src/chat/context/HistoryService.js";
 
 const formatter = new HistoryMessageFormatter();
 const attachment = {
@@ -82,7 +82,7 @@ test("generated image references and prompt lookup remain text-only", () => {
 });
 
 test("image removal is an edit observation while the earlier read retains its image", async () => {
-  const events = [
+  const observations = [
     {
       id: 1,
       kind: "READ",
@@ -96,20 +96,20 @@ test("image removal is an edit observation while the earlier read retains its im
       snapshotAttachmentsJson: null,
       previousContent: "",
     },
-  ].map((event) => ({
-    ...event,
+  ].map((observation) => ({
+    ...observation,
     platform: "discord",
     source: "LIVE",
     authorPlatformId: "human",
     messageId: 1,
   }));
   const history = new HistoryService(
-    { snapshot: async () => ({ events, fromExclusive: 0 }) },
+    { snapshot: async () => ({ observations, fromExclusive: 0 }) },
     { findGenerationInputsByIds: async () => new Map() },
   );
   const result = await history.fetchHistoryData("channel", "bot");
   assert.equal(result.pendingMessages[0].imageInputs[0].url, attachment.url);
   assert.equal(result.pendingMessages[1].imageInputs, undefined);
   assert.match(result.pendingMessages[1].content, /수정 목격/);
-  assert.deepEqual(result.eventSnapshot.events, events);
+  assert.deepEqual(result.observationSnapshot.observations, observations);
 });

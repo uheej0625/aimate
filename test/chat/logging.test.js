@@ -1,8 +1,8 @@
+import { testSession, issue } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChatFlow } from "../../src/chat/ChatFlow.js";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
-import { ChatGenerationAbortRegistry } from "../../src/chat/ChatGenerationAbortRegistry.js";
+import { ChatGenerationAbortRegistry } from "../../src/chat/generation/ChatGenerationAbortRegistry.js";
 import { EventBus } from "../../src/core/EventBus.js";
 import { createLogger } from "../../src/core/logger.js";
 import { captureLogs } from "../helpers/logs.js";
@@ -14,8 +14,7 @@ test("chat logs correlate concurrent success, silence, cancellation and failures
     ["success", "silent", "cancelled", "failed"].map(async (id) => {
       const aborts = new ChatGenerationAbortRegistry();
       const flow = new ChatFlow({
-        conversationSession: new ConversationSession(),
-        generationAbortRegistry: aborts,
+        conversationSession: testSession({ generationAbortRegistry: aborts }),
         eventBus: new EventBus(),
         channelRepository: { findById: async () => ({ id, platform: "cli" }) },
         generationLifecycle: {
@@ -55,11 +54,13 @@ test("chat logs correlate concurrent success, silence, cancellation and failures
             downstream.info({ event: "test.failure_handled" }),
         },
       });
-      await flow.execute({
-        channelPort: { platform: "cli", platformChannelId: id },
-        internalChannelId: id,
-        botId: "bot",
-      });
+      await flow.execute(
+        await issue(flow.conversationSession, {
+          channelPort: { platform: "cli", platformChannelId: id },
+          internalChannelId: id,
+          botId: "bot",
+        }),
+      );
     }),
   );
   for (const id of ["success", "silent", "cancelled", "failed"]) {

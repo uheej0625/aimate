@@ -67,7 +67,7 @@ model Channel {
 
   messages           Message[]
   generations        Generation[]
-  events             Event[]
+  observations       Observation[]
   conversationStates ConversationState[]
 
   createdAt DateTime @default(now())
@@ -125,8 +125,8 @@ model Message {
   generationId Int?
   generation   Generation? @relation(fields: [generationId], references: [id])
 
-  memories Memory[]
-  events   Event[]
+  memories     Memory[]
+  observations Observation[]
 
   deletedAt DateTime?
   editedAt  DateTime?
@@ -140,7 +140,7 @@ model Message {
   @@unique([channelId, channelMessageNo])
 }
 
-model Event {
+model Observation {
   id Int @id @default(autoincrement())
 
   characterId String
@@ -174,10 +174,10 @@ model Event {
 }
 
 model ConversationState {
-  characterId           String
-  channelId             String
-  channel               Channel @relation(fields: [channelId], references: [id])
-  handledThroughEventId Int     @default(0)
+  characterId                 String
+  channelId                   String
+  channel                     Channel @relation(fields: [channelId], references: [id])
+  handledThroughObservationId Int     @default(0)
 
   @@id([characterId, channelId])
 }
@@ -212,7 +212,7 @@ model Generation {
   discardedAt DateTime?
 
   messages       Message[]
-  events         Event[]
+  observations   Observation[]
   messageActions MessageAction[]
 
   createdAt DateTime @default(now())

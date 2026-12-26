@@ -5,7 +5,7 @@ import { getRequiredChatPromptName } from "../promptConfig.js";
  */
 export class ChatContextPreparer {
   /**
-   * @param {import('../../messages/HistoryService.js').HistoryService} historyService
+   * @param {import('./HistoryService.js').HistoryService} historyService
    * @param {import('../../config/ConfigManager.js').default} configManager
    * @param {import('./SequenceBuilder.js').SequenceBuilder} sequenceBuilder
    */
@@ -33,7 +33,7 @@ export class ChatContextPreparer {
       pendingMessages = [],
       messageIds = [],
       inputMessages = [],
-      eventSnapshot,
+      observationSnapshot,
     } = await this.historyService.fetchHistoryData(
       channelId,
       botId,
@@ -42,8 +42,9 @@ export class ChatContextPreparer {
 
     const promptName = getRequiredChatPromptName(this.configManager);
     const sequenceDef = await this.sequenceBuilder.loadSequence(promptName);
-    const { systemInstruction, context, participantResolver } =
+    const { systemInstruction, context, participantResolver, selectedIds } =
       await this.sequenceBuilder.build(sequenceDef, {
+        inputObservationIds: observationSnapshot?.inputObservationIds,
         historyMessages,
         pendingMessages,
         botId,
@@ -58,7 +59,13 @@ export class ChatContextPreparer {
       systemInstruction,
       messageIds,
       inputMessages,
-      eventSnapshot,
+      observationSnapshot: observationSnapshot && {
+        ...observationSnapshot,
+        // Tools and rerolls must see exactly the observations exposed to this model.
+        observations: observationSnapshot.observations.filter((row) =>
+          selectedIds.has(row.id),
+        ),
+      },
     };
   }
 }

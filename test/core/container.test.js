@@ -1,3 +1,4 @@
+import { begin, enqueue } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert";
 import { readFile } from "node:fs/promises";
@@ -63,6 +64,7 @@ test("createContainer exposes only application entrypoint dependencies", async (
     "messageHandler",
     "pendingWork",
     "rerollConversation",
+    "stopDisabledConversations",
     "storedMessageService",
   ]);
   assert.strictEqual(
@@ -86,10 +88,13 @@ test("decision mode is composed independently and shutdown drains its active API
   app.generationRepository.cancelInProgress = async () => {};
   t.after(() => app.close());
   const buffer = app.conversationBuffer;
-  assert.equal(buffer.mode, "decision");
+  assert.equal(buffer.constructor.name, "DecisionBuffer");
   buffer.settings.debounceMs = 1;
   buffer.settings.maxWaitMs = 1;
-  buffer.contextBuilder.build = async () => ({ state: {}, throughEventId: 1 });
+  buffer.contextBuilder.build = async () => ({
+    state: {},
+    throughObservationId: 1,
+  });
   app.generationRepository.create = async () => ({ id: 1 });
   app.generationRepository.updateDetailsAndStatusIfCurrent = async () => true;
   let entered;
@@ -110,7 +115,7 @@ test("decision mode is composed independently and shutdown drains its active API
     platform: "cli",
     platformChannelId: "decision-channel",
   };
-  buffer.add({
+  await enqueue(buffer, {
     channelPort,
     internalChannelId: "internal",
     botId: "bot",
@@ -138,11 +143,13 @@ test("character close aborts owned requests, blocks new work and drains before c
   const signal = app.generationAbortRegistry.register("channel", 99);
   const session = app.conversationBuffer.conversationSession;
   const channelPort = { platform: "cli", platformChannelId: "buffered" };
-  await app.conversationBuffer.add({
+  app.generationRepository.cancelProcessing = async () => {};
+  await enqueue(app.conversationBuffer, {
     channelPort,
     internalChannelId: "buffered",
   });
-  const activeTurn = session.begin("active-generation");
+  const activeChannel = { platform: "cli", platformChannelId: "active" };
+  const activeTurn = await begin(session, activeChannel);
   let finish;
   const pending = new Promise((resolve) => {
     finish = resolve;
@@ -154,14 +161,14 @@ test("character close aborts owned requests, blocks new work and drains before c
   };
   const closing = app.close();
   assert.equal(signal.aborted, true);
-  assert.equal(session.states.get(session.key(channelPort)).active, false);
-  assert.equal(session.isCurrent("active-generation", activeTurn), true);
+  assert.equal(session.decisionState(session.key(channelPort)).active, false);
+  assert.equal(session.isCurrent(session.key(activeChannel), activeTurn), true);
   assert.equal(cancelled, false);
   assert.deepEqual(await app.messageHandler.handle({}), { changed: false });
   finish();
   await closing;
   assert.equal(cancelled, true);
-  assert.equal(session.states.size, 0);
+  assert.equal(session.isWatching(session.key(activeChannel)), false);
   assert.equal(app.close(), closing);
 });
 
@@ -210,7 +217,7 @@ test("host, runtime and Discord connection abort before waiting for an in-flight
         credentials: loadAiCredentials({ AI_GATEWAY_API_KEY: "test-key" }),
       });
       app.botAccountService.initBotAccount = async () => {};
-      app.messageHandler.stopDisabledConversations = () => policyWork;
+      app.stopDisabledConversations = () => policyWork;
       app.generationRepository.cancelInProgress = async () =>
         calls.push("cancel");
       return app;

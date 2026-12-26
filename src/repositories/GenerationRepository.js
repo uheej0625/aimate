@@ -51,14 +51,14 @@ export class GenerationRepository {
    */
   async recordInputWithMessages(
     generationId,
-    { inputMessages, messageIds, eventSnapshot },
+    { inputMessages, messageIds, observationSnapshot },
   ) {
     const input = JSON.stringify({
       messages: inputMessages.map((content, index) => ({
         id: messageIds[index] ?? null,
         content,
       })),
-      eventSnapshot,
+      observationSnapshot,
     });
 
     return await prisma.$transaction(async (tx) => {
@@ -119,7 +119,7 @@ export class GenerationRepository {
       });
       if (result.count !== 1) return false;
       const snapshot = generation.input
-        ? JSON.parse(generation.input).eventSnapshot
+        ? JSON.parse(generation.input).observationSnapshot
         : null;
       if (snapshot) {
         const { characterId, channelId } = generation;
@@ -128,7 +128,7 @@ export class GenerationRepository {
           create: {
             characterId,
             channelId,
-            handledThroughEventId: snapshot.throughInclusive,
+            handledThroughObservationId: snapshot.throughInclusive,
           },
           update: {},
         });
@@ -136,9 +136,9 @@ export class GenerationRepository {
           where: {
             characterId,
             channelId,
-            handledThroughEventId: { lt: snapshot.throughInclusive },
+            handledThroughObservationId: { lt: snapshot.throughInclusive },
           },
-          data: { handledThroughEventId: snapshot.throughInclusive },
+          data: { handledThroughObservationId: snapshot.throughInclusive },
         });
       }
       return true;

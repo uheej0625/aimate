@@ -37,26 +37,26 @@ function field(name, value, inline = false) {
 }
 
 function requestText(input) {
-  const snapshot = input.eventSnapshot;
+  const snapshot = input.observationSnapshot;
   if (!snapshot) {
     return Array.isArray(input.messages)
       ? input.messages.map((message) => message.content).join("\n")
       : null;
   }
-  const inputIds = new Set(snapshot.inputEventIds);
+  const inputIds = new Set(snapshot.inputObservationIds);
   const original = (value) =>
     value == null ? "(내용 미상)" : JSON.stringify(value);
-  return snapshot.events
-    .filter((event) => inputIds.has(event.id))
+  return snapshot.observations
+    .filter((observation) => inputIds.has(observation.id))
     .sort(
       (a, b) => new Date(a.observedAt) - new Date(b.observedAt) || a.id - b.id,
     )
-    .map((event) => {
-      const number = `#${event.channelMessageNo ?? "?"}`;
-      const content = original(event.snapshotContent);
-      if (event.kind === "EDIT")
-        return `${number} [수정] ${original(event.previousContent)} → ${content}`;
-      if (event.kind === "DELETE") return `${number} [삭제] ${content}`;
+    .map((observation) => {
+      const number = `#${observation.channelMessageNo ?? "?"}`;
+      const content = original(observation.snapshotContent);
+      if (observation.kind === "EDIT")
+        return `${number} [수정] ${original(observation.previousContent)} → ${content}`;
+      if (observation.kind === "DELETE") return `${number} [삭제] ${content}`;
       return `${number} [메시지] ${content}`;
     })
     .join("\n");
@@ -146,11 +146,11 @@ export function buildLogButtons(record) {
 
 function pipeline(record) {
   const input = json(record.input, {});
-  const snapshot = input.eventSnapshot;
-  const ids = new Set(snapshot?.inputEventIds);
-  const observed = (snapshot?.events ?? [])
-    .filter((event) => ids.has(event.id))
-    .map((event) => new Date(event.observedAt).getTime())
+  const snapshot = input.observationSnapshot;
+  const ids = new Set(snapshot?.inputObservationIds);
+  const observed = (snapshot?.observations ?? [])
+    .filter((observation) => ids.has(observation.id))
+    .map((observation) => new Date(observation.observedAt).getTime())
     .filter(Number.isFinite);
   const started = new Date(record.createdAt).getTime();
   const waiting = observed.length ? Math.min(...observed, started) : started;

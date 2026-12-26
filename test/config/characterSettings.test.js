@@ -221,3 +221,44 @@ test(
     await source.close();
   },
 );
+
+test("reload freezes response strategy and timing while validating live settings atomically", (t) => {
+  const f = fixture(t);
+  f.config.conversation = {
+    responseMode: "buffer",
+    bufferTimeout: 123,
+    decision: { debounceMs: 50 },
+    historyLimit: null,
+  };
+  f.write();
+  const manager = f.create();
+  Object.assign(f.config.conversation, {
+    responseMode: "decision",
+    bufferTimeout: 999,
+    decision: { debounceMs: 0 },
+    historyLimit: 20,
+  });
+  f.config.messages = { maxLength: 100 };
+  f.write();
+  assert.ok(manager.load());
+  assert.deepEqual(manager.get("conversation"), {
+    responseMode: "buffer",
+    bufferTimeout: 123,
+    decision: { debounceMs: 50 },
+    historyLimit: 20,
+  });
+  for (const bad of [0, -1, "30", 1.5]) {
+    f.config.conversation.historyLimit = bad;
+    f.config.messages.maxLength = 200;
+    f.write();
+    assert.equal(manager.load(), null);
+    assert.equal(manager.get("conversation.historyLimit"), 20);
+    assert.equal(manager.get("messages.maxLength"), 100);
+  }
+  f.config.conversation.historyLimit = null;
+  f.config.humanize.typingDelayMin = 30;
+  f.config.humanize.typingDelayMax = 10;
+  f.write();
+  assert.equal(manager.load(), null);
+  assert.equal(manager.get("conversation.historyLimit"), 20);
+});

@@ -1,11 +1,17 @@
+import { testSession, begin } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MessageHandler } from "../../src/messages/MessageHandler.js";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
 
 function harness(overrides = {}) {
   let now = 0;
-  const session = new ConversationSession({ now: () => now });
+  const session = testSession({
+    now: () => now,
+    generationLifecycle: {
+      cancelActiveForChannel: async () => calls.push("cancel"),
+    },
+    generationAbortRegistry: { abortChannel: () => calls.push("abort") },
+  });
   const calls = [];
   const requests = [];
   const channel = { platform: "discord", platformChannelId: "channel" };
@@ -32,13 +38,12 @@ function harness(overrides = {}) {
   };
   const handler = new MessageHandler(
     service,
-    { cancelActiveForChannel: async () => calls.push("cancel") },
     {
-      add: (request) => requests.push(request),
+      add: async (input, scope) =>
+        requests.push(await scope.replace(input, input.receivedAt)),
       clear: () => calls.push("clear"),
     },
     { findByPlatformId: async () => ({ id: "internal" }) },
-    { abortChannel: () => calls.push("abort") },
     session,
   );
   const message = {
@@ -73,8 +78,12 @@ function harness(overrides = {}) {
 
 test("decision mode observes and queues input without replacing or aborting the active generation", async () => {
   const h = harness();
-  h.handler.conversationBuffer.mode = "decision";
-  const turn = h.session.begin(h.key);
+  h.handler.conversationBuffer.add = (input, scope) => {
+    scope.observe(input);
+    h.requests.push(input);
+  };
+  const turn = await begin(h.session, h.channel);
+  h.calls.length = 0;
   await h.handle("CREATE");
   assert.equal(h.session.isCurrent(h.key, turn), true);
   assert.deepEqual(h.calls, []);
@@ -94,7 +103,8 @@ test("disabled channels ignore new and unknown partial messages but maintain exi
     saveMessage: () => assert.fail("Disabled input must not be stored"),
   });
   h.handler.conversationPolicy = { isEnabled: async () => false };
-  h.session.begin(h.key);
+  await begin(h.session, h.channel);
+  h.calls.length = 0;
   assert.deepEqual(
     await h.handle("CREATE", {
       message: undefined,
@@ -126,7 +136,10 @@ test("disabling clears buffered work, invalidates the turn and aborts active gen
   const turn = h.requests[0].turnId;
   h.handler.conversationPolicy = { isEnabled: async () => false };
   h.calls.length = 0;
-  await h.handler.stopDisabledConversations();
+  await h.session.closeChannels({
+    policy: h.handler.conversationPolicy,
+    buffer: h.handler.conversationBuffer,
+  });
   assert.deepEqual(h.calls, ["clear", "abort", "cancel"]);
   assert.equal(h.session.isCurrent(h.key, turn), false);
   assert.equal(h.session.isWatching(h.key), false);
@@ -189,7 +202,8 @@ test("bots and duplicate events do not start or prolong watching", async () => {
     message: { ...h.message, author: { platformUserId: "bot", isBot: true } },
   });
   assert.equal(h.session.isWatching(h.key), false);
-  const turn = h.session.begin(h.key);
+  const turn = await begin(h.session, h.channel);
+  h.calls.length = 0;
   h.session.settle(h.key, turn);
   h.setTime(599_999);
   await h.handle("UPDATE");
@@ -227,7 +241,8 @@ test("an empty edit and user deletion remain observable during generation and gr
 
 test("bulk deletion schedules once and bot-only deletion never schedules", async () => {
   const h = harness();
-  h.session.begin(h.key);
+  await begin(h.session, h.channel);
+  h.calls.length = 0;
   await h.handle("DELETE", { platformMessageIds: ["m1", "m2", "m3"] });
   assert.equal(h.requests.length, 1);
   const bots = harness({
@@ -237,7 +252,7 @@ test("bulk deletion schedules once and bot-only deletion never schedules", async
       observedMessages: [{ isBot: true }],
     }),
   });
-  bots.session.begin(bots.key);
+  await begin(bots.session, bots.channel);
   await bots.handle("DELETE");
   assert.equal(bots.requests.length, 0);
 });
@@ -248,7 +263,8 @@ test("partial hydration preserves ordering and uses reception time at the ten-mi
     release = resolve;
   });
   const h = harness();
-  const turn = h.session.begin(h.key);
+  const turn = await begin(h.session, h.channel);
+  h.calls.length = 0;
   h.session.settle(h.key, turn);
   h.setTime(599_999);
   const edit = h.handle("UPDATE", {

@@ -1,3 +1,4 @@
+import { begin, issue } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert";
 import { execFileSync } from "node:child_process";
@@ -54,17 +55,19 @@ const { ServerRepository } = await import(
 const { MessageRepository } = await import(
   "../../src/repositories/MessageRepository.js"
 );
-const { EventRepository } = await import(
-  "../../src/repositories/EventRepository.js"
+const { ObservationRepository } = await import(
+  "../../src/repositories/ObservationRepository.js"
 );
 const { GenerationRepository } = await import(
   "../../src/repositories/GenerationRepository.js"
 );
 const { MessageService } = await import("../../src/messages/MessageService.js");
 const { MessageSender } = await import("../../src/messages/MessageSender.js");
-const { HistoryService } = await import("../../src/messages/HistoryService.js");
+const { HistoryService } = await import(
+  "../../src/chat/context/HistoryService.js"
+);
 const { HistoryMessageFormatter } = await import(
-  "../../src/messages/HistoryMessageFormatter.js"
+  "../../src/chat/context/HistoryMessageFormatter.js"
 );
 const { CharacterContextBuilder } = await import(
   "../../src/character/CharacterContextBuilder.js"
@@ -104,13 +107,13 @@ const reactTool = (await import("../../src/tools/definitions/react.js"))
   .default;
 const { ChatFlow } = await import("../../src/chat/ChatFlow.js");
 const { ChatGenerationLifecycle } = await import(
-  "../../src/chat/ChatGenerationLifecycle.js"
+  "../../src/chat/generation/ChatGenerationLifecycle.js"
 );
 const { ChatGenerationFailureHandler } = await import(
-  "../../src/chat/ChatGenerationFailureHandler.js"
+  "../../src/chat/generation/ChatGenerationFailureHandler.js"
 );
 const { ChatGenerationAbortRegistry } = await import(
-  "../../src/chat/ChatGenerationAbortRegistry.js"
+  "../../src/chat/generation/ChatGenerationAbortRegistry.js"
 );
 const { ConversationSession } = await import(
   "../../src/chat/ConversationSession.js"
@@ -183,7 +186,13 @@ test("Discord logs read existing records and API response text without changing 
       client: { channels: { fetch: async () => logChannel } },
       repository: new DiscordLogRepository("fixture"),
       eventBus: h.eventBus,
-      conversationBuffer: { buffers },
+      conversationBuffer: {
+        waiting: () =>
+          Array.from(buffers, ([key, { turnId }]) => {
+            const [platform, platformChannelId] = JSON.parse(key);
+            return { platform, platformChannelId, waitingId: turnId };
+          }),
+      },
       configManager: {
         get: (key) => (key === "character" ? "fixture" : "minimal"),
       },
@@ -225,7 +234,7 @@ test("Discord logs read existing records and API response text without changing 
     0,
   );
   assert.equal(
-    await prisma.event.count({ where: { channelId: logRecord.id } }),
+    await prisma.observation.count({ where: { channelId: logRecord.id } }),
     0,
   );
   assert.equal(h.bufferedRequests.length, 0);
@@ -300,7 +309,7 @@ test("Discord logs read existing records and API response text without changing 
         id: prepared.messageIds[index],
         content,
       })),
-      eventSnapshot: prepared.eventSnapshot,
+      observationSnapshot: prepared.observationSnapshot,
     }),
   });
   buffers.delete(key);
@@ -322,7 +331,7 @@ test("Discord logs read existing records and API response text without changing 
   );
   await h.generationRepository.completeChat(generation.id, new Date());
   assert.deepEqual(
-    await new DiscordLogRepository("fixture").pendingEvents(
+    await new DiscordLogRepository("fixture").pendingObservations(
       saved.channel.id,
       "fixture",
     ),
@@ -363,7 +372,7 @@ test("Discord logs read existing records and API response text without changing 
   assert.equal(
     sent.length,
     1,
-    "Message and Event rows do not create separate logs",
+    "Message and Observation rows do not create separate logs",
   );
   assert.ok(edits.every((item) => item.id === pendingCard.id));
   await h.messageService.saveMessage({
@@ -493,11 +502,13 @@ test("platform send time survives late reads, edits, deletion and replay snapsho
     where: { channelId },
   });
   assert.equal(generation.status, "COMPLETED");
-  const snapshot = JSON.parse(generation.input).eventSnapshot;
-  assert.ok(snapshot.events.every((e) => e.sentAt === sentAt.toISOString()));
-  assert.equal(snapshot.events[0].observedAt, observedAt.toISOString());
+  const snapshot = JSON.parse(generation.input).observationSnapshot;
+  assert.ok(
+    snapshot.observations.every((e) => e.sentAt === sentAt.toISOString()),
+  );
+  assert.equal(snapshot.observations[0].observedAt, observedAt.toISOString());
   assert.deepEqual(
-    snapshot.events.map((e) => [e.kind, e.source]),
+    snapshot.observations.map((e) => [e.kind, e.source]),
     [
       ["READ", "LIVE"],
       ["READ", "HISTORY"],
@@ -573,7 +584,7 @@ test("chat pipeline persists history and multiple model-free replies", async () 
     where: { channelId: channel.id },
     orderBy: { id: "asc" },
   });
-  const events = await prisma.event.findMany({
+  const observations = await prisma.observation.findMany({
     where: { channelId: channel.id },
     orderBy: { id: "asc" },
   });
@@ -610,10 +621,10 @@ test("chat pipeline persists history and multiple model-free replies", async () 
       isBot ? generationId !== null : generationId === null,
     ),
   );
-  assert.strictEqual(events.length, 5);
-  assert.ok(events.every(({ characterId }) => characterId === "fixture"));
+  assert.strictEqual(observations.length, 5);
+  assert.ok(observations.every(({ characterId }) => characterId === "fixture"));
   assert.ok(
-    events
+    observations
       .filter(
         ({ snapshotContent }) =>
           snapshotContent === "안녕" || snapshotContent === "아까 뭐라고 했지?",
@@ -621,7 +632,7 @@ test("chat pipeline persists history and multiple model-free replies", async () 
       .every(({ generationId }) => generationId === null),
   );
   assert.ok(
-    events
+    observations
       .filter(
         ({ snapshotContent }) =>
           !["안녕", "아까 뭐라고 했지?"].includes(snapshotContent),
@@ -677,7 +688,7 @@ for (const response of [
       1,
     );
     assert.equal(
-      await prisma.event.count({
+      await prisma.observation.count({
         where: { channelId: channel.id, kind: "SENT" },
       }),
       0,
@@ -687,13 +698,13 @@ for (const response of [
         .lastMessageNo,
       1,
     );
-    const snapshot = JSON.parse(generation.input).eventSnapshot;
+    const snapshot = JSON.parse(generation.input).observationSnapshot;
     assert.equal(
       (
         await prisma.conversationState.findFirst({
           where: { channelId: channel.id },
         })
-      ).handledThroughEventId,
+      ).handledThroughObservationId,
       snapshot.throughInclusive,
     );
     assert.deepEqual(
@@ -810,10 +821,10 @@ for (const content of ["", " \n\t"]) {
     assert.ok(hasObservation(modelRequests[0].messages, "user", content));
     const stored = await prisma.message.findFirst({
       where: { channelId: channelRecord.id, isBot: false },
-      include: { events: true, generation: true },
+      include: { observations: true, generation: true },
     });
     assert.equal(stored.content, content);
-    assert.equal(stored.events[0].kind, "READ");
+    assert.equal(stored.observations[0].kind, "READ");
     assert.equal(stored.generation, null);
     const generation = await prisma.generation.findFirst({
       where: { channelId: channelRecord.id },
@@ -847,14 +858,14 @@ test("bot delivery is stored once and its echoed create events never schedule a 
   assert.deepEqual(h.sentMessages, ["one bot reply"]);
   const replies = await prisma.message.findMany({
     where: { channelId: channelRecord.id, isBot: true },
-    include: { events: true, generation: true },
+    include: { observations: true, generation: true },
   });
   assert.equal(replies.length, 1);
   assert.equal(replies[0].platformId, sentMessage.platformMessageId);
   assert.equal(replies[0].content, "one bot reply");
   assert.equal(replies[0].generation.status, "COMPLETED");
   assert.deepEqual(
-    replies[0].events.map((event) => event.kind),
+    replies[0].observations.map((observation) => observation.kind),
     ["SENT"],
   );
 });
@@ -950,7 +961,7 @@ test("message persistence records changes and retains deletion tombstones", asyn
   assert.deepStrictEqual(repeatedDelete.deletedMessages, []);
   assert.strictEqual(deleted, null);
 
-  const events = await prisma.event.findMany({
+  const observations = await prisma.observation.findMany({
     where: {
       platform: "cli",
       platformMessageId: original.platformMessageId,
@@ -959,7 +970,7 @@ test("message persistence records changes and retains deletion tombstones", asyn
     orderBy: { id: "asc" },
   });
   assert.deepStrictEqual(
-    events.map(({ kind, snapshotContent }) => [kind, snapshotContent]),
+    observations.map(({ kind, snapshotContent }) => [kind, snapshotContent]),
     [
       ["READ", "before"],
       ["EDIT", "after"],
@@ -967,17 +978,20 @@ test("message persistence records changes and retains deletion tombstones", asyn
       ["DELETE", "before"],
     ],
   );
-  for (const event of events) {
-    assert.strictEqual(event.messageId, created.message.id);
-    assert.strictEqual(event.message.content, "before");
-    assert.ok(event.message.deletedAt instanceof Date);
-    assert.strictEqual(event.message.author.id, created.platformAccount.id);
+  for (const observation of observations) {
+    assert.strictEqual(observation.messageId, created.message.id);
+    assert.strictEqual(observation.message.content, "before");
+    assert.ok(observation.message.deletedAt instanceof Date);
     assert.strictEqual(
-      event.message.author.user.id,
+      observation.message.author.id,
+      created.platformAccount.id,
+    );
+    assert.strictEqual(
+      observation.message.author.user.id,
       created.platformAccount.userId,
     );
   }
-  assert.ok(events.every(({ generationId }) => generationId === null));
+  assert.ok(observations.every(({ generationId }) => generationId === null));
 
   const unknownId = `unknown-delete-${randomUUID()}`;
   await harness.messageService.deleteMessages(
@@ -992,7 +1006,7 @@ test("message persistence records changes and retains deletion tombstones", asyn
     created.channel.id,
     { observed: true },
   );
-  const unknownDeleteEvents = await prisma.event.findMany({
+  const unknownDeleteEvents = await prisma.observation.findMany({
     where: { platform: "cli", platformMessageId: unknownId },
   });
   assert.strictEqual(unknownDeleteEvents.length, 1);
@@ -1062,7 +1076,7 @@ test("soft deletion preserves references and hides messages from current queries
       const retained = await prisma.message.findUnique({
         where: { id: created.message.id },
         include: {
-          events: { orderBy: { id: "asc" } },
+          observations: { orderBy: { id: "asc" } },
           memories: true,
           author: true,
         },
@@ -1073,13 +1087,13 @@ test("soft deletion preserves references and hides messages from current queries
       assert.strictEqual(retained.author.id, created.platformAccount.id);
       assert.strictEqual(retained.memories[0].id, memory.id);
       assert.deepStrictEqual(
-        retained.events.map(({ kind }) => kind),
+        retained.observations.map(({ kind }) => kind),
         ["SENT"],
       );
       assert.ok(
-        retained.events.every(
-          (event) =>
-            event.snapshotAttachmentsJson === JSON.stringify(attachments),
+        retained.observations.every(
+          (observation) =>
+            observation.snapshotAttachmentsJson === JSON.stringify(attachments),
         ),
       );
 
@@ -1159,7 +1173,7 @@ test("failed input stays pending without character speech and joins new input on
     0,
   );
   assert.equal(
-    await prisma.event.count({
+    await prisma.observation.count({
       where: { generationId: generation.id, kind: "SENT" },
     }),
     0,
@@ -1333,12 +1347,12 @@ test("message delivery splits long text within the transport limit and stores or
     messages.map((message) => message.content),
     h.sentMessages,
   );
-  const events = await prisma.event.findMany({
+  const observations = await prisma.observation.findMany({
     where: { generationId: generation.id, kind: "SENT" },
     orderBy: { id: "asc" },
   });
   assert.deepEqual(
-    events.map((event) => event.snapshotContent),
+    observations.map((observation) => observation.snapshotContent),
     h.sentMessages,
   );
 });
@@ -1643,7 +1657,8 @@ test("observed identities and raw mentions survive storage while model and membe
     orderBy: { id: "desc" },
   });
   assert.equal(generation.status, "COMPLETED");
-  const snapshots = JSON.parse(generation.input).eventSnapshot.events;
+  const snapshots = JSON.parse(generation.input).observationSnapshot
+    .observations;
   assert.deepEqual(
     snapshots.map((e) => e.authorHandle),
     ["alice", "bob"],
@@ -1820,7 +1835,11 @@ async function discordConversationHarness(options = {}) {
   h.messageHandler.conversationBuffer.clear = () => {
     h.bufferedRequests.length = 0;
   };
-  service.reconcile = () => h.messageHandler.stopDisabledConversations();
+  service.reconcile = () =>
+    h.conversationSession.closeChannels({
+      policy: h.messageHandler.conversationPolicy,
+      buffer: h.messageHandler.conversationBuffer,
+    });
   return {
     ...h,
     service,
@@ -1894,7 +1913,7 @@ test("Discord policy registers inherited channels, ignores disabled input and pr
     "edited while off",
   );
   assert.equal(
-    await prisma.event.count({
+    await prisma.observation.count({
       where: { channelId: stored.channelId, kind: "EDIT" },
     }),
     0,
@@ -2008,7 +2027,7 @@ test("expired Discord activation stops buffered work and the runtime timer recon
   await h.chatFlow.execute(pending);
   assert.deepEqual(h.sentMessages, []);
   // Exercise the timer against a fresh live turn, with the persisted deadline already elapsed.
-  h.conversationSession.begin(h.conversationSession.key(h.channel));
+  await begin(h.conversationSession, h.channel, (await h.activate()).id);
   let reconciled;
   const stopped = new Promise((resolve, reject) => {
     const timeout = setTimeout(
@@ -2021,7 +2040,10 @@ test("expired Discord activation stops buffered work and the runtime timer recon
     };
   });
   h.service.start(async () => {
-    await h.messageHandler.stopDisabledConversations();
+    await h.conversationSession.closeChannels({
+      policy: h.messageHandler.conversationPolicy,
+      buffer: h.messageHandler.conversationBuffer,
+    });
     reconciled();
   });
   t.after(() => h.service.close());
@@ -2056,7 +2078,7 @@ test("decision ignore preserves observations without consuming generation input;
   await decideNow();
   assert.equal(requests.length, 0);
   assert.equal(h.sentMessages.length, 0);
-  const unhandled = await h.eventRepository.snapshot(channelRecord.id);
+  const unhandled = await h.observationRepository.snapshot(channelRecord.id);
   assert.equal(unhandled.fromExclusive, 0);
   const ignored = await prisma.generation.findFirst({
     where: { channelId: channelRecord.id, type: "DECISION" },
@@ -2083,14 +2105,18 @@ test("decision ignore preserves observations without consuming generation input;
     JSON.parse(JSON.stringify(states[0])),
   );
   assert.equal(
-    JSON.parse(ignored.input).throughEventId,
+    JSON.parse(ignored.input).throughObservationId,
     unhandled.throughInclusive,
   );
   assert.equal(ignored.sentAt, null);
   assert.doesNotMatch(ignored.apiRequest, /apiKey|Bearer|fixture-key/);
-  assert.ok(unhandled.events.every((event) => event.generationId === null));
   assert.ok(
-    unhandled.events.some(
+    unhandled.observations.every(
+      (observation) => observation.generationId === null,
+    ),
+  );
+  assert.ok(
+    unhandled.observations.some(
       (e) => e.platformMessageId === first.platformMessageId,
     ),
   );
@@ -2119,22 +2145,22 @@ test("decision ignore preserves observations without consuming generation input;
     }),
     2,
   );
-  const handled = await h.eventRepository.snapshot(channelRecord.id);
+  const handled = await h.observationRepository.snapshot(channelRecord.id);
   assert.ok(handled.fromExclusive >= unhandled.throughInclusive);
-  const nextContext = await h.eventRepository.decisionContext(
+  const nextContext = await h.observationRepository.decisionContext(
     channelRecord.id,
     h.botId,
     1,
   );
   assert.ok(nextContext.lastSentId);
   assert.ok(
-    nextContext.events.some(
+    nextContext.observations.some(
       (e) => e.id === nextContext.lastSentId && e.kind === "SENT",
     ),
   );
-  const foreign = new EventRepository({ get: () => "another-character" });
+  const foreign = new ObservationRepository({ get: () => "another-character" });
   assert.deepEqual(
-    (await foreign.decisionContext(channelRecord.id, h.botId, 20)).events,
+    (await foreign.decisionContext(channelRecord.id, h.botId, 20)).observations,
     [],
   );
 });
@@ -2221,7 +2247,7 @@ test("a stale successful Decision is persisted without creating a chat or consum
     0,
   );
   assert.equal(
-    (await h.eventRepository.snapshot(channelRecord.id)).fromExclusive,
+    (await h.observationRepository.snapshot(channelRecord.id)).fromExclusive,
     0,
   );
 });
@@ -2275,7 +2301,7 @@ for (const reason of ["failed", "timeout", "cancelled"]) {
     assert.ok(JSON.parse(record.apiRequest).state.messages.length);
     assert.equal(record.output, null);
     assert.equal(
-      (await h.eventRepository.snapshot(channelRecord.id)).fromExclusive,
+      (await h.observationRepository.snapshot(channelRecord.id)).fromExclusive,
       0,
     );
     assert.equal(h.sentMessages.length, 0);
@@ -2289,15 +2315,13 @@ test("Decision stop cancels only the active CHAT, not its own generation record"
     },
   });
   const channelRecord = await h.activate();
+  const turn = await begin(h.conversationSession, h.channel, channelRecord.id);
   const chat = await h.generationRepository.create({
     channelId: channelRecord.id,
     type: "CHAT",
     status: "PROCESSING",
     prompt: "minimal",
   });
-  const turn = h.conversationSession.begin(
-    h.conversationSession.key(h.channel),
-  );
   const { buffer, decideNow } = await attachDecision(h, async () =>
     fakeDecisionResult("stop"),
   );
@@ -2323,7 +2347,7 @@ test("Decision stop cancels only the active CHAT, not its own generation record"
     false,
   );
   assert.equal(
-    (await h.eventRepository.snapshot(channelRecord.id)).fromExclusive,
+    (await h.observationRepository.snapshot(channelRecord.id)).fromExclusive,
     0,
   );
 });
@@ -2365,10 +2389,8 @@ async function attachDecision(h, decide) {
     decider,
     chatFlow: h.chatFlow,
     conversationSession: h.conversationSession,
-    generationAbortRegistry: h.generationAbortRegistry,
-    generationLifecycle: h.messageHandler.generationLifecycle,
     generationRepository: h.generationRepository,
-    contextBuilder: new DecisionContext(h.eventRepository, settings),
+    contextBuilder: new DecisionContext(h.observationRepository, settings),
   });
   h.messageHandler.conversationBuffer = buffer;
   return {
@@ -2396,12 +2418,12 @@ function createHarness({
   characterId = "fixture",
   platformChannelId = null,
   messageTools = false,
+  historyLimit = null,
   participantSource = null,
   humanize = { enabled: true },
   messages = { maxLength: 1900 },
 }) {
   let now = 0;
-  const conversationSession = new ConversationSession({ now: () => now });
   const bufferedRequests = [];
   const generationAbortRegistry = new ChatGenerationAbortRegistry();
   const id = randomUUID();
@@ -2432,6 +2454,7 @@ function createHarness({
     },
     conversation: {
       maxContextMessages: 50,
+      historyLimit,
     },
     tools: { maxSteps: 5 },
     messages,
@@ -2451,7 +2474,7 @@ function createHarness({
   const channelRepository = new ChannelRepository();
   const serverRepository = new ServerRepository();
   const messageRepository = new MessageRepository(configManager);
-  const eventRepository = new EventRepository(configManager);
+  const observationRepository = new ObservationRepository(configManager);
   const generationRepository = new GenerationRepository(configManager);
   const eventBus = new EventBus();
   const messageService = new MessageService(
@@ -2460,11 +2483,11 @@ function createHarness({
     channelRepository,
     serverRepository,
     messageRepository,
-    eventRepository,
+    observationRepository,
     configManager,
   );
   const historyService = new HistoryService(
-    eventRepository,
+    observationRepository,
     messageRepository,
     new HistoryMessageFormatter(),
   );
@@ -2533,6 +2556,11 @@ function createHarness({
     generationLifecycle,
     eventBus,
   );
+  const conversationSession = new ConversationSession({
+    now: () => now,
+    generationLifecycle,
+    generationAbortRegistry,
+  });
   const chatFlow = new ChatFlow({
     chatContextPreparer,
     channelRepository,
@@ -2541,34 +2569,47 @@ function createHarness({
     generationLifecycle,
     failureHandler,
     eventBus,
-    generationAbortRegistry,
     conversationSession,
   });
   const messageHandler = new MessageHandler(
     messageService,
-    generationLifecycle,
-    { add: (request) => bufferedRequests.push(request) },
+    {
+      add: async (input, scope) =>
+        bufferedRequests.push(await scope.replace(input, input.receivedAt)),
+      clear: () => {
+        bufferedRequests.length = 0;
+      },
+      has: () => bufferedRequests.length > 0,
+    },
     channelRepository,
-    generationAbortRegistry,
     conversationSession,
   );
-  const rerollConversation = new RerollConversation(
+  const rerollConversation = new RerollConversation({
     messageRepository,
     messageService,
     chatFlow,
     generationLifecycle,
     conversationSession,
-  );
+    conversationBuffer: {
+      clear: (...args) => messageHandler.conversationBuffer.clear(...args),
+    },
+    conversationPolicy: {
+      isEnabled: (channel) =>
+        messageHandler.conversationPolicy?.isEnabled(channel) ?? true,
+    },
+  });
   const executeChat = async () => {
     const channelRecord = await channelRepository.findByPlatformId(
       channel.platform,
       channel.platformChannelId,
     );
-    return await chatFlow.execute({
-      channelPort: channel,
-      internalChannelId: channelRecord.id,
-      botId,
-    });
+    return await chatFlow.execute(
+      await issue(conversationSession, {
+        channelPort: channel,
+        internalChannelId: channelRecord.id,
+        botId,
+      }),
+    );
   };
 
   return {
@@ -2586,7 +2627,7 @@ function createHarness({
     chatFlow,
     executeChat,
     historyService,
-    eventRepository,
+    observationRepository,
     messageHandler,
     conversationSession,
     bufferedRequests,
@@ -2698,7 +2739,8 @@ test("observed edit and deletion reach the model even after an earlier response"
   assert.equal(input.messages.length, 1);
   assert.match(input.messages[0].content, /아 그게/);
   assert.ok(
-    input.eventSnapshot.throughInclusive > firstState.handledThroughEventId,
+    input.observationSnapshot.throughInclusive >
+      firstState.handledThroughObservationId,
   );
   assert.ok(
     generations.every((generation) => generation.status === "COMPLETED"),
@@ -2719,7 +2761,7 @@ test("idle edits and deletions remain unobserved; a later edit marker is a histo
   await h.receive("CREATE", { message: other });
   await h.flush();
   h.setTime(600_000);
-  const before = await prisma.event.count({
+  const before = await prisma.observation.count({
     where: { channelId: channelRecord.id },
   });
   await h.receive("UPDATE", {
@@ -2731,7 +2773,7 @@ test("idle edits and deletions remain unobserved; a later edit marker is a histo
   });
   await h.receive("DELETE", { platformMessageIds: [other.platformMessageId] });
   assert.equal(
-    await prisma.event.count({ where: { channelId: channelRecord.id } }),
+    await prisma.observation.count({ where: { channelId: channelRecord.id } }),
     before,
   );
   assert.equal(h.bufferedRequests.length, 2);
@@ -2753,14 +2795,19 @@ test("idle edits and deletions remain unobserved; a later edit marker is a histo
     orderBy: { id: "desc" },
   });
   const input = JSON.parse(generation.input);
-  const read = input.eventSnapshot.events.find(
-    (event) => event.source === "HISTORY" && event.snapshotContent === "B",
+  const read = input.observationSnapshot.observations.find(
+    (observation) =>
+      observation.source === "HISTORY" && observation.snapshotContent === "B",
   );
   assert.ok(read.editedAt);
-  assert.equal(input.eventSnapshot.inputEventIds.includes(read.id), false);
   assert.equal(
-    input.eventSnapshot.events.some(
-      (event) => event.kind === "EDIT" || event.kind === "DELETE",
+    input.observationSnapshot.inputObservationIds.includes(read.id),
+    false,
+  );
+  assert.equal(
+    input.observationSnapshot.observations.some(
+      (observation) =>
+        observation.kind === "EDIT" || observation.kind === "DELETE",
     ),
     false,
   );
@@ -2789,15 +2836,16 @@ test("deletion while watching never reveals an intermediate edit made while idle
     platformMessageIds: [original.platformMessageId],
   });
   await h.flush();
-  const events = await prisma.event.findMany({
+  const observations = await prisma.observation.findMany({
     where: { channelId: channelRecord.id },
     orderBy: { id: "asc" },
   });
   assert.equal(
-    events.find((event) => event.kind === "DELETE").snapshotContent,
+    observations.find((observation) => observation.kind === "DELETE")
+      .snapshotContent,
     "seen A",
   );
-  assert.equal(JSON.stringify(events).includes("unseen B"), false);
+  assert.equal(JSON.stringify(observations).includes("unseen B"), false);
 });
 
 test("an edit interrupts in-flight generation and stale completion cannot advance the cursor", async () => {
@@ -2857,8 +2905,8 @@ test("an edit interrupts in-flight generation and stale completion cannot advanc
           },
         },
       })
-    ).handledThroughEventId,
-    completedState.handledThroughEventId,
+    ).handledThroughObservationId,
+    completedState.handledThroughObservationId,
   );
 });
 
@@ -2912,26 +2960,29 @@ test("a change during delivery preserves the confirmed chunk but cancels remaini
   });
   const input = JSON.parse(last.input);
   assert.equal(
-    input.eventSnapshot.events.some(
-      (event) => event.kind === "SENT" && event.snapshotContent === "partial",
+    input.observationSnapshot.observations.some(
+      (observation) =>
+        observation.kind === "SENT" &&
+        observation.snapshotContent === "partial",
     ),
     true,
   );
   assert.equal(input.messages.length, 2);
 });
 
-test("reroll reuses fixed input repeatedly and excludes discarded output without rewinding progress", async () => {
+test("reroll reuses inputs beyond historyLimit repeatedly and excludes discarded output without rewinding progress", async () => {
   let calls = 0;
   const h = createHarness({
+    historyLimit: 1,
     generateTextFn: async () => fakeTextResult(`## messages\nreply ${++calls}`),
   });
   const channelRecord = await h.activate();
-  await h.receive("CREATE", {
-    message: createUserMessage(h, {
-      id: randomUUID(),
-      content: "original input",
-    }),
-  });
+  const originals = ["original input", "second input"];
+  for (const content of originals) {
+    await h.receive("CREATE", {
+      message: createUserMessage(h, { id: randomUUID(), content }),
+    });
+  }
   await h.flush();
   let previousCursor = 0;
   for (let i = 0; i < 2; i++) {
@@ -2970,11 +3021,11 @@ test("reroll reuses fixed input repeatedly and excludes discarded output without
     assert.equal(last.status, "COMPLETED");
     assert.deepEqual(
       input.messages.map((message) => message.content),
-      ["original input"],
+      originals,
     );
     assert.equal(
-      input.eventSnapshot.events.some(
-        (event) => event.snapshotContent === output.content,
+      input.observationSnapshot.observations.some(
+        (observation) => observation.snapshotContent === output.content,
       ),
       false,
     );
@@ -2986,8 +3037,8 @@ test("reroll reuses fixed input repeatedly and excludes discarded output without
         },
       },
     });
-    assert.ok(state.handledThroughEventId >= previousCursor);
-    previousCursor = state.handledThroughEventId;
+    assert.ok(state.handledThroughObservationId >= previousCursor);
+    previousCursor = state.handledThroughObservationId;
   }
 });
 
@@ -3009,9 +3060,9 @@ test("a failed observation write rolls back the message change", async () => {
     content: "atomic original",
   });
   await h.receive("CREATE", { message: original });
-  const create = h.eventRepository.create.bind(h.eventRepository);
-  h.eventRepository.create = async () => {
-    throw new Error("event insert failed");
+  const create = h.observationRepository.create.bind(h.observationRepository);
+  h.observationRepository.create = async () => {
+    throw new Error("observation insert failed");
   };
   await assert.rejects(
     h.receive("UPDATE", {
@@ -3021,9 +3072,9 @@ test("a failed observation write rolls back the message change", async () => {
         observationId: "rollback-revision",
       },
     }),
-    /event insert failed/,
+    /observation insert failed/,
   );
-  h.eventRepository.create = create;
+  h.observationRepository.create = create;
   assert.equal(
     (
       await h.messageRepository.findByPlatformId(
@@ -3080,12 +3131,17 @@ test("mixed bulk deletion records one batch and schedules only once", async () =
   await h.receive("DELETE", { platformMessageIds: ids });
   await h.receive("DELETE", { platformMessageIds: ids });
   assert.equal(h.bufferedRequests.length, before + 1);
-  const deleted = await prisma.event.findMany({
+  const deleted = await prisma.observation.findMany({
     where: { channelId: channelRecord.id, kind: "DELETE" },
   });
   assert.equal(deleted.length, 4);
-  assert.ok(deleted.some((event) => event.snapshotContent === null));
-  assert.equal(new Set(deleted.map((event) => event.batchId)).size, 1);
+  assert.ok(
+    deleted.some((observation) => observation.snapshotContent === null),
+  );
+  assert.equal(
+    new Set(deleted.map((observation) => observation.batchId)).size,
+    1,
+  );
   assert.ok(deleted[0].batchId);
 });
 
@@ -3132,7 +3188,7 @@ test("a confirmed output can fill a deletion tombstone without restoring the mes
     generateTextFn: async () => fakeTextResult("## messages\nreply"),
   });
   await h.activate();
-  h.conversationSession.begin(h.conversationSession.key(h.channel));
+  await begin(h.conversationSession, h.channel, (await h.activate()).id);
   const output = await h.channel.send({ content: "actually delivered" });
   await h.receive("DELETE", { platformMessageIds: [output.platformMessageId] });
   const saved = await h.messageService.saveMessage(output, null, undefined, {
@@ -3141,14 +3197,14 @@ test("a confirmed output can fill a deletion tombstone without restoring the mes
   assert.ok(saved.message.deletedAt);
   assert.ok(saved.message.authorId);
   assert.equal(saved.message.isBot, true);
-  const events = await prisma.event.findMany({
+  const observations = await prisma.observation.findMany({
     where: { messageId: saved.message.id },
   });
   assert.deepEqual(
-    events.map((event) => event.kind),
+    observations.map((observation) => observation.kind),
     ["DELETE", "SENT"],
   );
-  assert.equal(events[1].snapshotContent, "actually delivered");
+  assert.equal(observations[1].snapshotContent, "actually delivered");
   assert.equal(
     await h.messageRepository.findByPlatformId("cli", output.platformMessageId),
     null,
@@ -3179,7 +3235,7 @@ test("storage retry after confirmed delivery does not send the response twice", 
   });
   assert.equal(generation.status, "COMPLETED");
   assert.equal(
-    await prisma.event.count({
+    await prisma.observation.count({
       where: { channelId: channelRecord.id, kind: "SENT" },
     }),
     1,
@@ -3210,8 +3266,8 @@ test("replaying an older snapshot does not resurrect outputs discarded since it 
     orderBy: { id: "desc" },
   });
   assert.equal(
-    JSON.parse(second.input).eventSnapshot.events.some(
-      (event) => event.snapshotContent === "output 1",
+    JSON.parse(second.input).observationSnapshot.observations.some(
+      (observation) => observation.snapshotContent === "output 1",
     ),
     true,
   );
@@ -3224,8 +3280,8 @@ test("replaying an older snapshot does not resurrect outputs discarded since it 
   );
   assert.deepEqual(input.inputMessages, ["second turn"]);
   assert.equal(
-    input.eventSnapshot.events.some(
-      (event) => event.snapshotContent === "output 1",
+    input.observationSnapshot.observations.some(
+      (observation) => observation.snapshotContent === "output 1",
     ),
     false,
   );
@@ -3233,7 +3289,7 @@ test("replaying an older snapshot does not resurrect outputs discarded since it 
   assert.equal(input.pendingMessages.length, 2);
 });
 
-test("context includes all observed messages and handled events beyond the configured limit", async () => {
+test("context includes all observed messages and handled observations beyond the configured limit", async () => {
   const requests = [];
   const h = createHarness({
     generateTextFn: async (request) => {
@@ -3254,10 +3310,12 @@ test("context includes all observed messages and handled events beyond the confi
       { observed: true },
     );
   }
-  const initial = await h.eventRepository.snapshot(channel.id);
-  assert.equal(initial.events.length, 55);
-  assert.equal(initial.events[0].snapshotContent, "historical 0");
-  assert.ok(initial.events.every((event) => event.source === "LIVE"));
+  const initial = await h.observationRepository.snapshot(channel.id);
+  assert.equal(initial.observations.length, 55);
+  assert.equal(initial.observations[0].snapshotContent, "historical 0");
+  assert.ok(
+    initial.observations.every((observation) => observation.source === "LIVE"),
+  );
   await h.executeChat();
   await h.receive("CREATE", {
     message: createUserMessage(h, {
@@ -3299,7 +3357,7 @@ test("fixed numbers survive observation gaps, late history, edits, deletion and 
   const unseen = await save("stored but not read", false);
   assert.equal(unseen.message.channelMessageNo, 3);
   assert.equal(
-    await prisma.event.count({ where: { messageId: unseen.message.id } }),
+    await prisma.observation.count({ where: { messageId: unseen.message.id } }),
     0,
   );
   const late = await save("chat 11, discovered later", false);
@@ -3346,11 +3404,11 @@ test("fixed numbers survive observation gaps, late history, edits, deletion and 
     readHistory: (options) =>
       readCliHistory(repository, h.channel.platformChannelId, options),
   });
-  const snapshot = await h.eventRepository.snapshot(channel.id);
+  const snapshot = await h.observationRepository.snapshot(channel.id);
   assert.deepEqual(
-    snapshot.events
-      .filter((event) => event.messageId === resumed.message.id)
-      .map((event) => event.channelMessageNo),
+    snapshot.observations
+      .filter((observation) => observation.messageId === resumed.message.id)
+      .map((observation) => observation.channelMessageNo),
     [2, 2, 2],
   );
   const prepared = await new ChatContextPreparer(
@@ -3363,6 +3421,9 @@ test("fixed numbers survive observation gaps, late history, edits, deletion and 
       build: async (_sequence, input) => ({
         systemInstruction: "",
         context: input.pendingMessages,
+        selectedIds: new Set(
+          input.pendingMessages.map((row) => row.observationId),
+        ),
       }),
     },
   ).prepare(channel.id, h.botId);
@@ -3416,8 +3477,8 @@ test("concurrent message storage issues unique numbers and deduplicates platform
 test("failed first observation rolls back number allocation and tombstones keep their numbers", async () => {
   const h = createHarness({ generateTextFn: async () => fakeTextResult("") });
   const channel = await h.activate();
-  const create = h.eventRepository.create.bind(h.eventRepository);
-  h.eventRepository.create = async () => {
+  const create = h.observationRepository.create.bind(h.observationRepository);
+  h.observationRepository.create = async () => {
     throw new Error("observation failed");
   };
   await assert.rejects(
@@ -3434,7 +3495,7 @@ test("failed first observation rolls back number allocation and tombstones keep 
       .lastMessageNo,
     0,
   );
-  h.eventRepository.create = create;
+  h.observationRepository.create = create;
   const output = await h.channel.send({ content: "confirmed output" });
   await h.messageService.deleteMessages(
     "cli",
@@ -3604,8 +3665,9 @@ test("react-only generations finish without issuing a message number", async () 
       await prisma.conversationState.findFirst({
         where: { channelId: channel.id },
       })
-    ).handledThroughEventId,
-    (await prisma.event.findFirst({ where: { channelId: channel.id } })).id,
+    ).handledThroughObservationId,
+    (await prisma.observation.findFirst({ where: { channelId: channel.id } }))
+      .id,
   );
 });
 
@@ -3707,7 +3769,7 @@ test("characters independently deduplicate CREATE and EDIT deliveries and retain
     editedAt: new Date("2026-11-08T01:00:00Z"),
   };
   await a.messageService.updateMessage(edited, { observed: true });
-  const count = await prisma.event.count({
+  const count = await prisma.observation.count({
     where: { channelId: first.channel.id },
   });
   for (let i = 0; i < 2; i++) {
@@ -3716,12 +3778,14 @@ test("characters independently deduplicate CREATE and EDIT deliveries and retain
       b.botId,
     );
     assert.deepEqual(
-      context.eventSnapshot.events.map((event) => event.snapshotContent),
+      context.observationSnapshot.observations.map(
+        (observation) => observation.snapshotContent,
+      ),
       ["tomorrow"],
     );
   }
   assert.equal(
-    await prisma.event.count({ where: { channelId: first.channel.id } }),
+    await prisma.observation.count({ where: { channelId: first.channel.id } }),
     count,
   );
   const witnessed = await b.messageService.updateMessage(edited, {
@@ -3734,14 +3798,14 @@ test("characters independently deduplicate CREATE and EDIT deliveries and retain
       .observedChanged,
     false,
   );
-  const event = await prisma.event.findFirst({
+  const observation = await prisma.observation.findFirst({
     where: {
       characterId: "observer-b",
       messageId: first.message.id,
       kind: "EDIT",
     },
   });
-  assert.equal(event.previousContent, "tomorrow");
+  assert.equal(observation.previousContent, "tomorrow");
 });
 
 test("reverting edits and late versions preserve received snapshots without rolling shared state back", async () => {
@@ -3763,12 +3827,12 @@ test("reverting edits and late versions preserve received snapshots without roll
   await b.messageService.updateMessage(middle, { observed: true });
   await b.messageService.updateMessage(reverted, { observed: true });
   await b.messageService.updateMessage(middle, { observed: true });
-  const events = await prisma.event.findMany({
+  const observations = await prisma.observation.findMany({
     where: { characterId: "observer-b", messageId: saved.message.id },
     orderBy: { id: "asc" },
   });
   assert.deepEqual(
-    events.map((event) => event.snapshotContent),
+    observations.map((observation) => observation.snapshotContent),
     ["original", "middle", "original"],
   );
   assert.equal(
@@ -3807,7 +3871,7 @@ test("DELETE remains observable by each character after another observer already
     (await b.messageService.deleteMessages(...args)).observedMessages.length,
     0,
   );
-  const deletion = await prisma.event.findFirst({
+  const deletion = await prisma.observation.findFirst({
     where: {
       characterId: "observer-b",
       messageId: saved.message.id,
@@ -3845,10 +3909,10 @@ test("explicit history reads use only authorized platform snapshots, never the s
     b.botId,
   );
   assert.deepEqual(
-    input.eventSnapshot.events.map((event) => [
-      event.kind,
-      event.source,
-      event.snapshotContent,
+    input.observationSnapshot.observations.map((observation) => [
+      observation.kind,
+      observation.source,
+      observation.snapshotContent,
     ]),
     [["READ", "HISTORY", "platform snapshot"]],
   );
@@ -3865,7 +3929,7 @@ test("explicit history reads use only authorized platform snapshots, never the s
     { canRead: async () => false },
   );
   assert.equal(
-    await prisma.event.count({
+    await prisma.observation.count({
       where: { characterId: "observer-b", channelId: saved.channel.id },
     }),
     1,
@@ -3936,7 +4000,7 @@ test("a received output is linked by its sender later and shared inputs never ov
   );
   await a.messageService.saveMessage(output, ga.id, [], { kind: "SENT" });
   assert.equal(
-    await prisma.event.count({
+    await prisma.observation.count({
       where: { messageId: received.message.id, kind: "SENT" },
     }),
     1,
@@ -3947,7 +4011,7 @@ test("a received output is linked by its sender later and shared inputs never ov
   });
   assert.equal(
     (
-      await prisma.event.findFirst({
+      await prisma.observation.findFirst({
         where: { messageId: received.message.id, kind: "SENT" },
       })
     ).snapshotContent,
@@ -3955,18 +4019,25 @@ test("a received output is linked by its sender later and shared inputs never ov
   );
   await a.generationRepository.discard(ga.id);
   assert.ok(
-    (await b.eventRepository.snapshot(saved.channel.id)).events.some(
-      (event) => event.source === "HISTORY" && event.generationId === ga.id,
+    (
+      await b.observationRepository.snapshot(saved.channel.id)
+    ).observations.some(
+      (observation) =>
+        observation.source === "HISTORY" && observation.generationId === ga.id,
     ),
   );
   assert.ok(
-    (await b.eventRepository.snapshot(saved.channel.id)).events.some(
-      (event) => event.messageId === received.message.id,
+    (
+      await b.observationRepository.snapshot(saved.channel.id)
+    ).observations.some(
+      (observation) => observation.messageId === received.message.id,
     ),
   );
   assert.ok(
-    !(await a.eventRepository.snapshot(saved.channel.id)).events.some(
-      (event) => event.messageId === received.message.id,
+    !(
+      await a.observationRepository.snapshot(saved.channel.id)
+    ).observations.some(
+      (observation) => observation.messageId === received.message.id,
     ),
   );
 });
@@ -3983,7 +4054,10 @@ test("new sessions read the last 50 CLI messages once, exclude triggering input 
       { observed: false },
     );
   }
-  assert.deepEqual((await h.eventRepository.snapshot(channel.id)).events, []);
+  assert.deepEqual(
+    (await h.observationRepository.snapshot(channel.id)).observations,
+    [],
+  );
   let reads = 0;
   h.channel.readHistory = async (options) => {
     reads++;
@@ -3998,15 +4072,17 @@ test("new sessions read the last 50 CLI messages once, exclude triggering input 
   await h.receive("CREATE", { message });
   await h.receive("CREATE", { message });
   assert.equal(reads, 1);
-  const snapshot = await h.eventRepository.snapshot(channel.id);
+  const snapshot = await h.observationRepository.snapshot(channel.id);
   assert.equal(
-    snapshot.events.filter((event) => event.source === "HISTORY").length,
+    snapshot.observations.filter(
+      (observation) => observation.source === "HISTORY",
+    ).length,
     50,
   );
   assert.deepEqual(
-    snapshot.events
-      .filter((event) => event.source === "HISTORY")
-      .map((event) => event.snapshotContent),
+    snapshot.observations
+      .filter((observation) => observation.source === "HISTORY")
+      .map((observation) => observation.snapshotContent),
     Array.from({ length: 50 }, (_, i) => `past ${i + 5}`),
   );
   assert.deepEqual(
@@ -4046,7 +4122,7 @@ test("history read failures, revoked access and foreign channel snapshots never 
   };
   assert.equal(await b.messageService.readRecentHistory(failed), 0);
   assert.deepEqual(
-    (await b.eventRepository.snapshot(saved.channel.id)).events,
+    (await b.observationRepository.snapshot(saved.channel.id)).observations,
     [],
   );
   let allowed = true;
@@ -4061,7 +4137,7 @@ test("history read failures, revoked access and foreign channel snapshots never 
     canRead: async () => allowed,
   });
   assert.deepEqual(
-    (await b.eventRepository.snapshot(saved.channel.id)).events,
+    (await b.observationRepository.snapshot(saved.channel.id)).observations,
     [],
   );
   const foreign = { ...original, platformChannelId: randomUUID() };
@@ -4073,7 +4149,7 @@ test("history read failures, revoked access and foreign channel snapshots never 
     /authorized channel/,
   );
   assert.deepEqual(
-    (await b.eventRepository.snapshot(saved.channel.id)).events,
+    (await b.observationRepository.snapshot(saved.channel.id)).observations,
     [],
   );
 });
@@ -4097,9 +4173,9 @@ test("attachment revisions are received snapshots and missing revision identity 
     editedAt: new Date(),
   };
   await a.messageService.updateMessage(version, { observed: true });
-  const context = await b.eventRepository.snapshot(saved.channel.id);
+  const context = await b.observationRepository.snapshot(saved.channel.id);
   assert.equal(
-    context.events[0].snapshotAttachmentsJson,
+    context.observations[0].snapshotAttachmentsJson,
     JSON.stringify(original.attachments),
   );
   await assert.rejects(
@@ -4118,8 +4194,8 @@ test("attachment revisions are received snapshots and missing revision identity 
   });
   assert.equal(witnessed.observedChanged, true);
   const observed = (
-    await b.eventRepository.snapshot(saved.channel.id)
-  ).events.at(-1);
+    await b.observationRepository.snapshot(saved.channel.id)
+  ).observations.at(-1);
   assert.equal(
     observed.snapshotAttachmentsJson,
     JSON.stringify(version.attachments),
@@ -4275,7 +4351,7 @@ test("characters converse as owned bots while cancellation, reroll, policies and
   assert.equal((await pb.list(policy))[0].effect, "deny");
   const logsA = new DiscordLogRepository(a.messageService.characterId),
     logsB = new DiscordLogRepository(b.messageService.characterId);
-  const ownDeletion = await prisma.event.create({
+  const ownDeletion = await prisma.observation.create({
     data: {
       characterId: a.messageService.characterId,
       channelId: channel.id,
@@ -4286,7 +4362,7 @@ test("characters converse as owned bots while cancellation, reroll, policies and
       source: "LIVE",
     },
   });
-  const pendingInputs = await logsA.pendingEvents(channel.id);
+  const pendingInputs = await logsA.pendingObservations(channel.id);
   assert.equal(
     pendingInputs.some(({ id }) => id === ownDeletion.id),
     false,
@@ -4460,4 +4536,119 @@ test("one character runs two platform conversations concurrently with separate c
   });
   assert.equal(secondOutput.author.platformId, secondSelf);
   assert.equal(secondOutput.isBot, false);
+});
+
+test("historyLimit bounds only handled observations, keeps all 21 inputs and rejects hidden action targets", async () => {
+  const modelCalls = [];
+  let reaction,
+    dispatched = 0;
+  const h = createHarness({
+    historyLimit: 20,
+    messageTools: true,
+    humanize: { enabled: false },
+    generateTextFn: async (request) => {
+      modelCalls.push(request);
+      if (modelCalls.length === 2)
+        reaction = await request.tools.react.execute({
+          targetMessageNo: 1,
+          emoji: "👍",
+        });
+      return fakeTextResult("## messages\nreceived");
+    },
+  });
+  h.channel.react = async () => {
+    dispatched++;
+  };
+  const channel = await h.activate();
+  const add = async (content) =>
+    h.messageService.saveMessage(
+      createUserMessage(h, { id: randomUUID(), content }),
+    );
+  for (let i = 1; i <= 25; i++) await add("past " + i);
+  await h.executeChat();
+  for (let i = 1; i <= 21; i++) await add("new " + i);
+  await h.executeChat();
+  const [first, second] = await prisma.generation.findMany({
+    where: { channelId: channel.id, type: "CHAT" },
+    orderBy: { id: "asc" },
+  });
+  assert.equal(second.status, "COMPLETED");
+  const input = JSON.parse(second.input);
+  const snapshot = input.observationSnapshot;
+  assert.equal(
+    snapshot.fromExclusive,
+    JSON.parse(first.input).observationSnapshot.throughInclusive,
+  );
+  // The first reply (SENT) was confirmed after the original input snapshot.
+  assert.equal(snapshot.observations.length, 20 + 1 + 21);
+  assert.equal(snapshot.observations[0].snapshotContent, "past 6");
+  assert.equal(snapshot.inputObservationIds.length, 21);
+  assert.deepEqual(
+    input.messages.map((row) => row.content),
+    Array.from({ length: 21 }, (_, i) => "new " + (i + 1)),
+  );
+  assert.equal(hasObservation(modelCalls[1].messages, "user", "past 1"), false);
+  for (let i = 1; i <= 21; i++)
+    assert.ok(hasObservation(modelCalls[1].messages, "user", "new " + i));
+  assert.match(reaction.error, /has not been observed/);
+  assert.equal(dispatched, 0);
+  const next = await h.observationRepository.snapshot(channel.id);
+  assert.equal(next.fromExclusive, snapshot.throughInclusive);
+  assert.equal(next.observations.length, 21);
+});
+
+test("duplicate start cannot finish the real turn, and stale timers cannot supersede a reroll", async () => {
+  const started = deferred(),
+    finish = deferred();
+  let calls = 0;
+  const h = createHarness({
+    humanize: { enabled: false },
+    generateTextFn: async () => {
+      calls++;
+      if (calls === 1) {
+        started.resolve();
+        await finish.promise;
+      }
+      return fakeTextResult("## messages\nanswer " + calls);
+    },
+  });
+  const channel = await h.activate();
+  const receive = (content) =>
+    h.receive("CREATE", {
+      message: createUserMessage(h, { id: randomUUID(), content }),
+    });
+  await receive("original");
+  const running = h.flush();
+  await started.promise;
+  await h.flush();
+  assert.equal(calls, 1);
+  finish.resolve();
+  await running;
+  assert.deepEqual(h.sentMessages, ["answer 1"]);
+  const output = await prisma.message.findFirst({
+    where: { channelId: channel.id, isBot: true },
+  });
+  await receive("additional");
+  const stale = h.bufferedRequests.at(-1);
+  await h.rerollConversation.execute({
+    platform: "cli",
+    generationId: output.generationId,
+    platformMessageIds: [output.platformId],
+    conversationRequest: {
+      channelPort: h.channel,
+      internalChannelId: channel.id,
+      botId: h.botId,
+    },
+  });
+  await h.chatFlow.execute(stale);
+  assert.equal(calls, 2);
+  const latest = await prisma.generation.findFirst({
+    where: { channelId: channel.id },
+    orderBy: { id: "desc" },
+  });
+  assert.deepEqual(
+    JSON.parse(latest.input).messages.map((m) => m.content),
+    ["original", "additional"],
+  );
+  assert.equal(latest.status, "COMPLETED");
 });

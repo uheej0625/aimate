@@ -77,16 +77,16 @@ export class DiscordLogRepository {
     });
   }
 
-  async pendingEvents(channelId) {
+  async pendingObservations(channelId) {
     const characterId = this.characterId;
     const state = await this.database.conversationState.findUnique({
       where: { characterId_channelId: { characterId, channelId } },
     });
-    const events = await this.database.event.findMany({
+    const observations = await this.database.observation.findMany({
       where: {
         characterId,
         channelId,
-        id: { gt: state?.handledThroughEventId ?? 0 },
+        id: { gt: state?.handledThroughObservationId ?? 0 },
         source: "LIVE",
         kind: { in: ["READ", "EDIT", "DELETE"] },
         message: {
@@ -111,10 +111,10 @@ export class DiscordLogRepository {
       },
       orderBy: [{ observedAt: "asc" }, { id: "asc" }],
     });
-    return events
+    return observations
       .filter(({ message }) => message.author?.user.characterId !== characterId)
-      .map(({ message, ...event }) => ({
-        ...event,
+      .map(({ message, ...observation }) => ({
+        ...observation,
         channelMessageNo: message.channelMessageNo,
       }));
   }

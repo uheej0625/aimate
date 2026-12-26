@@ -51,18 +51,9 @@ ai:
 conversation:
   responseMode: decision # buffer: 기존 방식(API 불필요), decision: 참여 여부 판단
   maxContextMessages: 20
-  maxHistoryDays: 30
+  historyLimit: null # Chat에서 처리한 과거 관찰 수. null은 전체, 미처리 입력은 항상 보존
   bufferTimeout: 5000 # ms
-  decision:
-    debounceMs: 1000 # 0: 입력을 모으는 예약 대기 없이 판단
-    maxWaitMs: 5000
-    recheckMs: 5000 # wait 후 첫 재평가 기준 간격, 응답 확률과 비슷하면 단축
-    recheckMultiplier: 2 # wait가 이어질 때 간격 증가 배수 (> 1)
-    maxRecheckMs: 30000 # 재평가 간격 상한, 새 입력 시 초기화
-    maxContextMessages: 20
-    maxContextTokens: 4000 # UTF-8 크기로 추정한 입력 예산, 정확한 토큰 수는 모델에 따라 다름
-    character: "" # 참여 판단에 필요한 짧은 캐릭터 설명
-    rules: "" # 프롬프트 팩의 기본 참여 규칙에 덧붙일 캐릭터별 규칙
+  decision: {} # 응답 판단.md 참고. 재정의할 항목만 지정
 messages:
   maxLength: 1900
 humanize:
@@ -73,9 +64,6 @@ humanize:
 logging:
   level: info
 features:
-  enableSlashCommands: true
-  enableTextCommands: true
   enableDM: true
-  enableChannelMention: true
 tools:
   maxSteps: 5

@@ -5,6 +5,10 @@
  *
  * Priority: Environment Variables > default.yaml
  */
+import {
+  retainStartupSettings,
+  validateRuntimeSettings,
+} from "./runtimeSettings.js";
 import ConfigManager from "./ConfigManager.js";
 import { ConfigurationError } from "./ConfigurationError.js";
 import path from "path";
@@ -56,7 +60,10 @@ export function createConfigManager({
   watch = !isTestRuntime(),
 } = {}) {
   return new ConfigManager(configPath, {
-    onLoad: (manager) => applyEnvOverrides(manager, env),
+    onLoad: (manager) => {
+      applyEnvOverrides(manager, env);
+      validateRuntimeSettings(manager);
+    },
   }).initialize({ watch });
 }
 
@@ -72,7 +79,7 @@ export function createCharacterConfigManager({
   let connections;
   return new ConfigManager(configPath, {
     source,
-    onLoad: (current) => {
+    onLoad: (current, previous) => {
       selectedId = getRequiredCharacterId(
         selectedId === undefined ? current : { get: () => selectedId },
       );
@@ -101,6 +108,8 @@ export function createCharacterConfigManager({
         connections: structuredClone(connections),
       };
       applyEnvOverrides(current, env);
+      retainStartupSettings(current, previous);
+      validateRuntimeSettings(current);
     },
   }).initialize({ watch });
 }
@@ -119,6 +128,15 @@ export async function validateAiConfig(
     throw new Error("validateAiConfig requires a config manager.");
   }
 
+  const validate = (candidate) =>
+    validateActiveSettings(candidate, purposes, credentials);
+  validate(manager);
+  if (manager instanceof ConfigManager) manager.validateReload = validate;
+  return true;
+}
+
+function validateActiveSettings(manager, purposes, credentials) {
+  validateRuntimeSettings(manager);
   validateConversationConfig(manager, credentials);
 
   const missing = new Set();

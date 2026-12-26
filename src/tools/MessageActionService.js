@@ -108,11 +108,12 @@ export class MessageActionService {
           throw new Error(
             `Message #${targetMessageNo} is unavailable in the current channel.`,
           );
-        const events = generation.input
-          ? (JSON.parse(generation.input).eventSnapshot?.events ?? [])
+        const observations = generation.input
+          ? (JSON.parse(generation.input).observationSnapshot?.observations ??
+            [])
           : [];
-        const observed = events.some(
-          (event) => event.channelMessageNo === targetMessageNo,
+        const observed = observations.some(
+          (observation) => observation.channelMessageNo === targetMessageNo,
         );
         if (!observed && !(target.generationId === generationId))
           throw new Error(

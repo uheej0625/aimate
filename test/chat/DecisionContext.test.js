@@ -5,7 +5,7 @@ import {
   estimateDecisionTokens,
 } from "../../src/chat/decision/DecisionContext.js";
 
-function event(id, extra = {}) {
+function observation(id, extra = {}) {
   return {
     id,
     platformMessageId: `m${id}`,
@@ -19,7 +19,7 @@ function event(id, extra = {}) {
     ...extra,
   };
 }
-function harness(events, options = {}) {
+function harness(observations, options = {}) {
   const settings = {
     maxContextMessages: 20,
     maxContextTokens: 4000,
@@ -33,8 +33,8 @@ function harness(events, options = {}) {
       decisionContext: async (...args) => {
         calls.push(args);
         return {
-          events,
-          lastSentId: events.find((e) => e.kind === "SENT")?.id,
+          observations,
+          lastSentId: observations.find((e) => e.kind === "SENT")?.id,
         };
       },
     },
@@ -51,14 +51,14 @@ function harness(events, options = {}) {
   const batch = {
     ids: new Set(["m3"]),
     metadata: new Map(),
-    throughEventId: 2,
+    throughObservationId: 2,
     lastAt: performance.now(),
     rechecks: 0,
     omitted: 0,
   };
   const assistant = {
     active: true,
-    inputThroughEventId: 2,
+    inputThroughObservationId: 2,
     turnId: "internal-turn",
     deliveryVersion: 3,
   };
@@ -68,7 +68,7 @@ function harness(events, options = {}) {
 }
 
 test("ordinary messages use chat headers only when needed and carry no decision flags", async () => {
-  const h = harness([event(1), event(2), event(3)]);
+  const h = harness([observation(1), observation(2), observation(3)]);
   h.assistant.active = false;
   const { state } = await h.build();
   assert.deepEqual(state.messages, [
@@ -83,14 +83,14 @@ test("ordinary messages use chat headers only when needed and carry no decision 
 
 test("observed mentions identify their recipients and attachment-only messages retain their meaning", async () => {
   const h = harness([
-    event(1, { authorPlatformId: "123", authorHandle: "one" }),
-    event(2, {
+    observation(1, { authorPlatformId: "123", authorHandle: "one" }),
+    observation(2, {
       authorPlatformId: "456",
       authorHandle: "two",
       snapshotContent: "",
       snapshotAttachmentsJson: '[{"name":"photo.png"}]',
     }),
-    event(3, {
+    observation(3, {
       authorPlatformId: "123",
       authorHandle: "one",
       snapshotContent: "<@!456> <@789> 봐줘",
@@ -110,18 +110,18 @@ test("observed mentions identify their recipients and attachment-only messages r
 
 test("decision context marks new observations separately from current generation input and preserves edits/deletes", async () => {
   const h = harness([
-    event(1, { kind: "SENT", authorPlatformId: "bot" }),
-    event(2, { source: "HISTORY" }),
-    event(3, {
+    observation(1, { kind: "SENT", authorPlatformId: "bot" }),
+    observation(2, { source: "HISTORY" }),
+    observation(3, {
       kind: "EDIT",
       previousContent: "옛 질문",
       snapshotContent: "새 질문 <@123>",
     }),
-    event(4, { kind: "DELETE" }),
+    observation(4, { kind: "DELETE" }),
   ]);
   h.batch.ids.add("m4");
   const result = await h.build();
-  assert.equal(result.throughEventId, 4);
+  assert.equal(result.throughObservationId, 4);
   assert.deepEqual(
     result.state.messages.map((m) => m.tags),
     [
@@ -137,10 +137,10 @@ test("decision context marks new observations separately from current generation
   assert.deepEqual(result.state.assistant, { active: true });
   assert.doesNotMatch(
     JSON.stringify(result.state),
-    /"characterId"|"botId"|"eventId"|"messageId"|"observedAt"|"source"/,
+    /"characterId"|"botId"|"observationId"|"messageId"|"observedAt"|"source"/,
   );
   assert.equal(
-    h.batch.throughEventId,
+    h.batch.throughObservationId,
     2,
     "building context never acknowledges input",
   );
@@ -148,7 +148,7 @@ test("decision context marks new observations separately from current generation
 });
 
 test("rechecks include their count and elapsed silence without classifying the reason for waiting", async () => {
-  const h = harness([event(3, { snapshotContent: "잠깐 기다려줘" })]);
+  const h = harness([observation(3, { snapshotContent: "잠깐 기다려줘" })]);
   h.batch.rechecks = 4;
   h.batch.lastAt = performance.now() - 10000;
   h.request.channelPort.isDirect = true;
@@ -163,7 +163,7 @@ test("rechecks include their count and elapsed silence without classifying the r
 });
 
 test("reply targets outside history are fetched only through the authorized channel and deduplicated", async () => {
-  const h = harness([event(3)]);
+  const h = harness([observation(3)]);
   h.batch.metadata.set("m3", {
     replyToMessageId: "old",
     mentionedUserIds: ["bot"],
@@ -189,7 +189,7 @@ test("reply targets outside history are fetched only through the authorized chan
 });
 
 test("inaccessible reply is explicitly unknown, and shutdown abort is propagated", async () => {
-  const h = harness([event(3)]);
+  const h = harness([observation(3)]);
   h.batch.metadata.set("m3", { replyToMessageId: "gone" });
   h.request.channelPort.readMessage = async () => {
     throw new Error("not found");
@@ -206,7 +206,7 @@ test("inaccessible reply is explicitly unknown, and shutdown abort is propagated
 });
 
 test("past replies keep visible links without fetching old targets again", async () => {
-  const h = harness([event(1), event(2), event(3)]);
+  const h = harness([observation(1), observation(2), observation(3)]);
   h.batch.metadata.set("m1", { replyToMessageId: "outside" });
   h.batch.metadata.set("m2", { replyToMessageId: "m1" });
   let reads = 0;
@@ -225,7 +225,7 @@ test("past replies keep visible links without fetching old targets again", async
 test("long Korean messages and metadata stay within the estimated token budget with explicit truncation", async () => {
   const h = harness(
     Array.from({ length: 20 }, (_, i) =>
-      event(i + 1, {
+      observation(i + 1, {
         snapshotContent: "긴한국어메시지😀".repeat(5000),
       }),
     ),
@@ -244,19 +244,19 @@ test("long Korean messages and metadata stay within the estimated token budget w
 });
 
 test("last sent message and referenced observations take priority over older history", async () => {
-  const events = [
-    event(1, {
+  const observations = [
+    observation(1, {
       kind: "SENT",
       authorPlatformId: "bot",
       authorDisplayName: "봇",
     }),
-    event(2),
+    observation(2),
     ...Array.from({ length: 18 }, (_, i) =>
-      event(i + 3, { snapshotContent: "긴 대화 ".repeat(100) }),
+      observation(i + 3, { snapshotContent: "긴 대화 ".repeat(100) }),
     ),
-    event(21),
+    observation(21),
   ];
-  const h = harness(events, { maxContextTokens: 1000 });
+  const h = harness(observations, { maxContextTokens: 1000 });
   h.batch.ids = new Set(["m21"]);
   h.batch.metadata.set("m21", { replyToMessageId: "m2" });
   const { state } = await h.build();
@@ -269,8 +269,8 @@ test("last sent message and referenced observations take priority over older his
 
 test("a long new message leaves room for the last bot reply", async () => {
   const h = harness([
-    event(1, { kind: "SENT", authorPlatformId: "bot" }),
-    event(3, { snapshotContent: "긴본문".repeat(4000) }),
+    observation(1, { kind: "SENT", authorPlatformId: "bot" }),
+    observation(3, { snapshotContent: "긴본문".repeat(4000) }),
   ]);
   const { state } = await h.build();
   assert.ok(

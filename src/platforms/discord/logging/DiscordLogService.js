@@ -129,7 +129,13 @@ export class DiscordLogService {
       this.since = new Date();
       return;
     }
-    await this.syncWaiting(subscriptions);
+    const pending = this.conversationBuffer
+      .waiting()
+      .filter((item) => item.platform === "discord");
+    await this.syncWaiting(subscriptions, pending);
+    const waitingChannels = new Set(
+      pending.map((item) => item.platformChannelId),
+    );
     const records = await this.repository.changes({
       since: this.since,
       guildIds: [...new Set(subscriptions.map((item) => item.guildId))],
@@ -139,18 +145,14 @@ export class DiscordLogService {
       if (record.updatedAt > this.since) this.since = record.updatedAt;
     }
     for (const entry of this.waiting.values()) {
-      if (!entry.cancelled && !this.isWaiting(entry.key)) {
+      if (!entry.cancelled && !waitingChannels.has(entry.channel.platformId)) {
         await this.cancelWaiting(entry, subscriptions);
       }
     }
   }
 
-  async syncWaiting(destinations) {
-    for (const [key, buffered] of this.conversationBuffer.buffers) {
-      if (!this.isWaiting(key)) continue;
-      const turnId = buffered.turnId ?? `decision:${key}:${buffered.revision}`;
-      const [platform, platformId] = JSON.parse(key);
-      if (platform !== "discord") continue;
+  async syncWaiting(destinations, pending) {
+    for (const { platformChannelId: platformId, waitingId } of pending) {
       const createdAt = new Date();
       let entry = this.waiting.get(platformId);
       const channel =
@@ -161,10 +163,9 @@ export class DiscordLogService {
       )
         continue;
       entry ??= {
-        key,
         channel,
         record: {
-          id: `waiting:${turnId}`,
+          id: `waiting:${waitingId}`,
           channelId: channel.id,
           type: "CHAT",
           status: "PENDING",
@@ -174,11 +175,15 @@ export class DiscordLogService {
           updatedAt: createdAt,
         },
       };
-      const events = await this.repository.pendingEvents(channel.id);
+      const observations = await this.repository.pendingObservations(
+        channel.id,
+      );
       const input = JSON.stringify({
-        eventSnapshot: {
-          events,
-          inputEventIds: events.map((event) => event.id),
+        observationSnapshot: {
+          observations,
+          inputObservationIds: observations.map(
+            (observation) => observation.id,
+          ),
         },
       });
       if (entry.record.input !== input) {
@@ -187,16 +192,6 @@ export class DiscordLogService {
       this.waiting.set(platformId, entry);
       await this.deliver(entry.record, channel, destinations);
     }
-  }
-
-  isWaiting(key) {
-    const entry = this.conversationBuffer.buffers.get(key);
-    return (
-      !!entry &&
-      (this.conversationBuffer.mode !== "decision" ||
-        entry.dirty ||
-        entry.running)
-    );
   }
 
   async cancelWaiting(entry, subscriptions) {

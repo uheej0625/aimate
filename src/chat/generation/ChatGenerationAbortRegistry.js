@@ -1,4 +1,4 @@
-import { createLogger } from "../core/logger.js";
+import { createLogger } from "../../core/logger.js";
 
 const logger = createLogger("ChatGenerationAbortRegistry");
 

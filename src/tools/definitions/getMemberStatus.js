@@ -11,6 +11,5 @@ export default {
     required: ["user"],
     additionalProperties: false,
   }),
-  execute: (input, context) =>
-    context.participantService.getStatus(input, context),
+  execute: (input, context) => context.getStatus(input),
 };

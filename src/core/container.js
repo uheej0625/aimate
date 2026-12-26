@@ -1,5 +1,5 @@
 import { MessageRepository } from "../repositories/MessageRepository.js";
-import { EventRepository } from "../repositories/EventRepository.js";
+import { ObservationRepository } from "../repositories/ObservationRepository.js";
 import { UserRepository } from "../repositories/UserRepository.js";
 import { PlatformAccountRepository } from "../repositories/PlatformAccountRepository.js";
 import { ChannelRepository } from "../repositories/ChannelRepository.js";
@@ -7,7 +7,7 @@ import { ServerRepository } from "../repositories/ServerRepository.js";
 import { GenerationRepository } from "../repositories/GenerationRepository.js";
 import { ChatGenerator } from "../ai/ChatGenerator.js";
 import { ImageGenerator } from "../ai/ImageGenerator.js";
-import { HistoryService } from "../messages/HistoryService.js";
+import { HistoryService } from "../chat/context/HistoryService.js";
 import { MessageService } from "../messages/MessageService.js";
 import { BotAccountService } from "../accounts/BotAccountService.js";
 import { CharacterContextBuilder } from "../character/CharacterContextBuilder.js";
@@ -17,7 +17,7 @@ import { AIResponseParser } from "../chat/response/AIResponseParser.js";
 import { ChatContextPreparer } from "../chat/context/ChatContextPreparer.js";
 import { GeneratedImageTagPolicy } from "../chat/response/GeneratedImageTagPolicy.js";
 import { GeneratedImageAttachmentResolver } from "../messages/GeneratedImageAttachmentResolver.js";
-import { HistoryMessageFormatter } from "../messages/HistoryMessageFormatter.js";
+import { HistoryMessageFormatter } from "../chat/context/HistoryMessageFormatter.js";
 import { validateAiConfig } from "../config/index.js";
 import { loadAiCredentials } from "../ai/credentials.js";
 import { MessageHandler } from "../messages/MessageHandler.js";
@@ -29,9 +29,9 @@ import { DecisionContext } from "../chat/decision/DecisionContext.js";
 import { getDecisionSettings } from "../chat/decision/config.js";
 import { MessageSender } from "../messages/MessageSender.js";
 import { ChatFlow } from "../chat/ChatFlow.js";
-import { ChatGenerationLifecycle } from "../chat/ChatGenerationLifecycle.js";
-import { ChatGenerationFailureHandler } from "../chat/ChatGenerationFailureHandler.js";
-import { ChatGenerationAbortRegistry } from "../chat/ChatGenerationAbortRegistry.js";
+import { ChatGenerationLifecycle } from "../chat/generation/ChatGenerationLifecycle.js";
+import { ChatGenerationFailureHandler } from "../chat/generation/ChatGenerationFailureHandler.js";
+import { ChatGenerationAbortRegistry } from "../chat/generation/ChatGenerationAbortRegistry.js";
 import { EventBus } from "./EventBus.js";
 import { ToolRegistry } from "../tools/ToolRegistry.js";
 import { ToolExecutionContextFactory } from "../tools/ToolExecutionContextFactory.js";
@@ -84,7 +84,7 @@ export async function createContainer({
   // Repositories (data layer)
   const historyMessageFormatter = new HistoryMessageFormatter();
   const messageRepository = new MessageRepository(configManager);
-  const eventRepository = new EventRepository(configManager);
+  const observationRepository = new ObservationRepository(configManager);
   const userRepository = new UserRepository();
   const platformAccountRepository = new PlatformAccountRepository();
   const channelRepository = new ChannelRepository();
@@ -92,7 +92,6 @@ export async function createContainer({
   const generationRepository = new GenerationRepository(configManager);
   const eventBus = new EventBus();
   const generationAbortRegistry = new ChatGenerationAbortRegistry();
-  const conversationSession = new ConversationSession();
 
   const messageService = new MessageService(
     userRepository,
@@ -100,7 +99,7 @@ export async function createContainer({
     channelRepository,
     serverRepository,
     messageRepository,
-    eventRepository,
+    observationRepository,
     configManager,
   );
   const messageActionService = new MessageActionService({
@@ -127,7 +126,7 @@ export async function createContainer({
 
   // Services (business logic layer)
   const historyService = new HistoryService(
-    eventRepository,
+    observationRepository,
     messageRepository,
     historyMessageFormatter,
   );
@@ -170,6 +169,10 @@ export async function createContainer({
     generationRepository,
     configManager,
   );
+  const conversationSession = new ConversationSession({
+    generationLifecycle,
+    generationAbortRegistry,
+  });
   const failureHandler = new ChatGenerationFailureHandler(
     generationLifecycle,
     eventBus,
@@ -182,7 +185,6 @@ export async function createContainer({
     generationLifecycle,
     failureHandler,
     eventBus,
-    generationAbortRegistry,
     conversationSession,
     conversationPolicy,
   });
@@ -190,13 +192,6 @@ export async function createContainer({
   const getGenerationInfo = new GetGenerationInfo(
     messageRepository,
     characterId,
-  );
-  const rerollConversation = new RerollConversation(
-    messageRepository,
-    messageService,
-    chatFlow,
-    generationLifecycle,
-    conversationSession,
   );
   const channelCatalog = new ChannelCatalog(
     channelRepository,
@@ -210,35 +205,39 @@ export async function createContainer({
       ? new ConversationDecider(configManager, credentials)
       : null;
   if (decider) await decider.loadPrompt();
-  const conversationBuffer =
-    configManager.get("conversation.responseMode") === "decision"
-      ? new DecisionBuffer({
-          chatFlow,
-          conversationSession,
-          generationAbortRegistry,
-          generationLifecycle,
-          generationRepository,
+  const conversationBuffer = decider
+    ? new DecisionBuffer({
+        chatFlow,
+        conversationSession,
+        generationRepository,
+        conversationPolicy,
+        settings: decisionSettings,
+        decider,
+        contextBuilder: new DecisionContext(
+          observationRepository,
+          decisionSettings,
           conversationPolicy,
-          settings: decisionSettings,
-          decider,
-          contextBuilder: new DecisionContext(
-            eventRepository,
-            decisionSettings,
-            conversationPolicy,
-            {
-              timeZone: characterConfig.timezone,
-              language: configManager.get("app.language"),
-            },
-          ),
-        })
-      : new ConversationBuffer(chatFlow, configManager, conversationSession);
+          {
+            timeZone: characterConfig.timezone,
+            language: configManager.get("app.language"),
+          },
+        ),
+      })
+    : new ConversationBuffer(chatFlow, configManager, conversationSession);
 
+  const rerollConversation = new RerollConversation({
+    messageRepository,
+    messageService,
+    chatFlow,
+    generationLifecycle,
+    conversationSession,
+    conversationBuffer,
+    conversationPolicy,
+  });
   const messageHandler = new MessageHandler(
     messageService,
-    generationLifecycle,
     conversationBuffer,
     channelRepository,
-    generationAbortRegistry,
     conversationSession,
     conversationPolicy,
   );
@@ -255,18 +254,17 @@ export async function createContainer({
     characterId,
     pendingWork,
     connections,
+    stopDisabledConversations() {
+      return conversationSession.closeChannels({
+        policy: conversationPolicy,
+        buffer: conversationBuffer,
+      });
+    },
     async closePlatform(platform) {
-      for (const key of [...conversationSession.states.keys()]) {
-        const [source, platformChannelId] = JSON.parse(key);
-        if (source !== platform) continue;
-        conversationBuffer.clear({ platform, platformChannelId });
-        conversationSession.stop(key);
-        const channel = await channelRepository.findByPlatformId(
-          platform,
-          platformChannelId,
-        );
-        if (channel) generationAbortRegistry.abortChannel(channel.id);
-      }
+      await conversationSession.closeChannels({
+        platform,
+        buffer: conversationBuffer,
+      });
       await generationRepository.cancelPlatform(platform);
     },
     close() {
@@ -274,7 +272,7 @@ export async function createContainer({
         messageHandler.closed = true;
         chatFlow.closed = true;
         conversationBuffer.clearAll();
-        generationAbortRegistry.abortAll();
+        conversationSession.shutdown();
         const drained = await drain(
           [
             ...pendingWork,

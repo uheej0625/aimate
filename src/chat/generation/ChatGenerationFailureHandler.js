@@ -1,5 +1,5 @@
-import { AppEvents } from "../core/EventBus.js";
-import { createLogger } from "../core/logger.js";
+import { AppEvents } from "../../core/EventBus.js";
+import { createLogger } from "../../core/logger.js";
 
 const logger = createLogger("ChatGenerationFailureHandler");
 

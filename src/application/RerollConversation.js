@@ -2,13 +2,15 @@
  * Coordinates stored-message cleanup and conversation regeneration.
  */
 export class RerollConversation {
-  constructor(
+  constructor({
     messageRepository,
     messageService,
     chatFlow,
     generationLifecycle,
     conversationSession,
-  ) {
+    conversationBuffer,
+    conversationPolicy,
+  }) {
     this.characterId = messageService.characterId;
     this.generationRepository = generationLifecycle.generationRepository;
     this.messageRepository = messageRepository;
@@ -16,6 +18,8 @@ export class RerollConversation {
     this.chatFlow = chatFlow;
     this.generationLifecycle = generationLifecycle;
     this.conversationSession = conversationSession;
+    this.conversationBuffer = conversationBuffer;
+    this.conversationPolicy = conversationPolicy;
   }
 
   async prepare({ platform, platformMessageId }) {
@@ -78,19 +82,31 @@ export class RerollConversation {
       throw new Error("Reroll ownership or channel mismatch.");
     const session = this.conversationSession;
     const key = session.key(conversationRequest.channelPort);
-    const { deletedCount } = await session.run(key, async () => {
+    const { deletedCount, request } = await session.run(key, async (scope) => {
+      const { channelPort, internalChannelId } = conversationRequest;
+      const observed = session.isWatching(key);
+      this.conversationBuffer.clear(channelPort, "reroll");
       await this.generationLifecycle.discard(generationId);
-      return await this.messageService.deleteMessages(
+      const { deletedCount } = await this.messageService.deleteMessages(
         platform,
         platformMessageIds,
-        conversationRequest.internalChannelId,
-        { observed: session.isWatching(key) },
+        internalChannelId,
+        { observed },
       );
+      if (
+        !session.accepts(channelPort) ||
+        !(await this.conversationPolicy.isEnabled(channelPort))
+      ) {
+        await scope.close();
+        return { deletedCount };
+      }
+      const request = await scope.replace({
+        ...conversationRequest,
+        rerollGenerationId: generationId,
+      });
+      return { deletedCount, request };
     });
-    await this.chatFlow.execute({
-      ...conversationRequest,
-      rerollGenerationId: generationId,
-    });
+    if (request) await this.chatFlow.execute(request);
     return { deletedCount };
   }
 }

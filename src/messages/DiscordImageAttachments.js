@@ -1,6 +1,6 @@
 export const MAX_IMAGES_PER_MESSAGE = 4;
 
-/** References only: immutable events and generation inputs never contain bytes. */
+/** References only: immutable observations and generation inputs never contain bytes. */
 export function discordImageAttachments(message) {
   if (message.platform !== "discord" || !message.attachmentsJson) {
     return { images: [], notice: "" };

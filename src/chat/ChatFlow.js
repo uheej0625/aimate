@@ -13,7 +13,6 @@ export class ChatFlow {
     generationLifecycle,
     failureHandler,
     eventBus,
-    generationAbortRegistry,
     conversationSession,
     conversationPolicy = null,
   }) {
@@ -26,7 +25,6 @@ export class ChatFlow {
       generationLifecycle,
       failureHandler,
       eventBus,
-      generationAbortRegistry,
       conversationSession,
       conversationPolicy,
     });
@@ -34,6 +32,7 @@ export class ChatFlow {
 
   execute(request) {
     if (this.closed) return Promise.resolve();
+    if (!request.turnId) throw new Error("ChatFlow requires an issued turnId.");
     const task = withLogContext(
       {
         platform: request.channelPort.platform,
@@ -115,12 +114,8 @@ export class ChatFlow {
         );
       }
     } finally {
-      if (turn.generation)
-        this.generationAbortRegistry.unregister(
-          turn.internalChannelId,
-          turn.generation.id,
-        );
-      if (!turn.settled && turn.turnId)
+      if (turn.generation) turn.claim.unregister(turn.generation.id);
+      if (turn.claim && !turn.settled)
         await turn.run(() =>
           this.conversationSession.settle(turn.key, turn.turnId),
         );
@@ -132,7 +127,7 @@ export class ChatFlow {
     const startedAt = performance.now();
     const turn = {
       ...request,
-      turnId: request.turnId ?? null,
+      claim: null,
       rerollGenerationId: request.rerollGenerationId ?? null,
       key: session.key(request.channelPort),
       sentAt: null,
@@ -144,6 +139,7 @@ export class ChatFlow {
     turn.run = (operation) => session.run(turn.key, operation);
     turn.isCurrent = () =>
       !this.closed &&
+      session.accepts(turn.channelPort) &&
       session.isCurrent(turn.key, turn.turnId) &&
       !turn.abortSignal?.aborted;
     turn.fields = () => ({
@@ -173,32 +169,27 @@ export class ChatFlow {
   }
 
   async #startTurn(turn) {
-    const started = await turn.run(async () => {
-      if (this.closed || (turn.turnId && !turn.isCurrent())) return false;
-      if (
-        this.conversationPolicy &&
-        !(await this.conversationPolicy.isEnabled(turn.channelPort))
-      ) {
-        this.conversationSession.stop(turn.key);
+    const started = await turn.run(async (scope) => {
+      turn.claim = scope.start(turn);
+      if (!turn.claim) return false;
+      if (!(await turn.delivery.canDeliver())) {
+        await scope.close();
         return false;
       }
-      turn.turnId ??= this.conversationSession.begin(turn.key);
       turn.channelRecord = await this.channelRepository.findById(
         turn.internalChannelId,
       );
       if (!turn.channelRecord)
         throw new Error(`Channel ${turn.internalChannelId} no longer exists.`);
-      this.generationAbortRegistry.abortChannel(turn.internalChannelId);
-      await this.generationLifecycle.cancelActiveForChannel(
-        turn.internalChannelId,
-      );
+      if (!turn.isCurrent()) return false;
       turn.generation = await this.generationLifecycle.startChatGeneration(
         turn.channelRecord,
       );
-      turn.abortSignal = this.generationAbortRegistry.register(
-        turn.internalChannelId,
-        turn.generation.id,
-      );
+      if (!turn.isCurrent()) {
+        await this.generationLifecycle.cancel(turn.generation.id);
+        return false;
+      }
+      turn.abortSignal = turn.claim.register(turn.generation.id);
       return true;
     });
     if (!started)
@@ -227,7 +218,7 @@ export class ChatFlow {
         this.conversationSession.recordInput(
           turn.key,
           turn.turnId,
-          input.eventSnapshot?.throughInclusive ?? 0,
+          input.observationSnapshot?.throughInclusive ?? 0,
         );
       return recorded === false ? null : input;
     });
@@ -237,7 +228,8 @@ export class ChatFlow {
           event: "generation.input.prepared",
           contextMessageCount: prepared.context.length,
           inputMessageCount: prepared.messageIds.length,
-          eventCount: prepared.eventSnapshot?.events?.length ?? 0,
+          observationCount:
+            prepared.observationSnapshot?.observations?.length ?? 0,
         },
         "Generation input prepared",
       );
@@ -332,7 +324,7 @@ export class ChatFlow {
         id: prepared.messageIds[index],
         content,
       })),
-      eventSnapshot: prepared.eventSnapshot,
+      observationSnapshot: prepared.observationSnapshot,
     });
     await this.eventBus.emitAsync(AppEvents.GenerationCompleted, {
       ...turn.payload(),

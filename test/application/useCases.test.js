@@ -1,9 +1,9 @@
+import { testSession } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert";
 import { StoredMessageService } from "../../src/application/StoredMessageService.js";
 import { GetGenerationInfo } from "../../src/application/GetGenerationInfo.js";
 import { RerollConversation } from "../../src/application/RerollConversation.js";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
 import { ChannelCatalog } from "../../src/application/ChannelCatalog.js";
 
 test("StoredMessageService uses the common event handler for confirmed deletions", async () => {
@@ -77,8 +77,8 @@ test("GetGenerationInfo returns a parsed generation DTO", async () => {
 test("RerollConversation prepares cleanup and reruns the conversation", async () => {
   const deleted = [];
   const requests = [];
-  const useCase = new RerollConversation(
-    {
+  const useCase = new RerollConversation({
+    messageRepository: {
       findByPlatformId: async () => ({
         generationId: 7,
         isBot: true,
@@ -93,7 +93,7 @@ test("RerollConversation prepares cleanup and reruns the conversation", async ()
         { platform: "discord", platformId: "reply-2", isBot: true },
       ],
     },
-    {
+    messageService: {
       characterId: "fixture",
       channelRepository: {
         findById: async () => ({
@@ -106,17 +106,19 @@ test("RerollConversation prepares cleanup and reruns the conversation", async ()
         return { deletedCount: 2 };
       },
     },
-    {
+    chatFlow: {
       execute: async (request) => requests.push(request),
     },
-    {
+    generationLifecycle: {
       generationRepository: {
         findById: async () => ({ channelId: "internal-channel-1" }),
       },
       discard: async (id) => assert.equal(id, 7),
     },
-    new ConversationSession(),
-  );
+    conversationSession: testSession(),
+    conversationBuffer: { clear() {} },
+    conversationPolicy: { isEnabled: async () => true },
+  });
 
   const plan = await useCase.prepare({
     platform: "discord",
@@ -150,8 +152,13 @@ test("RerollConversation prepares cleanup and reruns the conversation", async ()
       { observed: false },
     ],
   ]);
+  assert.ok(requests[0].turnId);
   assert.deepStrictEqual(requests, [
-    { ...conversationRequest, rerollGenerationId: 7 },
+    {
+      ...conversationRequest,
+      rerollGenerationId: 7,
+      turnId: requests[0].turnId,
+    },
   ]);
 });
 

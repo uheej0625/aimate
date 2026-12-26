@@ -1,7 +1,7 @@
+import { testSession, begin, enqueue } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DecisionBuffer } from "../../src/chat/decision/DecisionBuffer.js";
-import { ConversationSession } from "../../src/chat/ConversationSession.js";
 
 const flush = () => new Promise(setImmediate);
 const outcome = (action) => ({
@@ -22,7 +22,14 @@ function deferred() {
 function harness(t, action = "ignore") {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
   t.mock.method(performance, "now", () => Date.now());
-  const session = new ConversationSession();
+  const session = testSession({
+    generationAbortRegistry: {
+      abortChannel: (id) => cancels.push(["abort", id]),
+    },
+    generationLifecycle: {
+      cancelActiveForChannel: async (id) => cancels.push(["cancel", id]),
+    },
+  });
   const channel = { platform: "discord", platformChannelId: "one" };
   const key = session.key(channel);
   const calls = [],
@@ -80,18 +87,12 @@ function harness(t, action = "ignore") {
           assistant,
           ids: [...batch.ids],
           recheck: batch.rechecks,
-          through: batch.throughEventId,
+          through: batch.throughObservationId,
         },
-        throughEventId: batch.throughEventId + batch.ids.size,
+        throughObservationId: batch.throughObservationId + batch.ids.size,
       }),
     },
     chatFlow: { execute: async (request) => starts.push(request) },
-    generationAbortRegistry: {
-      abortChannel: (id) => cancels.push(["abort", id]),
-    },
-    generationLifecycle: {
-      cancelActiveForChannel: async (id) => cancels.push(["cancel", id]),
-    },
   });
   t.after(() => buffer.clearAll());
   return {
@@ -107,8 +108,7 @@ function harness(t, action = "ignore") {
     generations,
     generationRepository,
     add(id = "m1", channelPort = channel) {
-      session.observe(session.key(channelPort));
-      buffer.add({
+      return enqueue(buffer, {
         channelPort,
         internalChannelId: channelPort.platformChannelId,
         botId: "bot",
@@ -124,18 +124,18 @@ function harness(t, action = "ignore") {
 
 test("decision debounce combines messages and maximum wait prevents starvation", async (t) => {
   const h = harness(t);
-  h.add("a");
+  await h.add("a");
   await h.tick(500);
-  h.add("b");
+  await h.add("b");
   await h.tick(999);
   assert.equal(h.calls.length, 0);
   await h.tick(1);
   assert.deepEqual(h.calls[0].state.ids, ["a", "b"]);
   assert.equal(h.starts.length, 0);
-  h.add("c");
+  await h.add("c");
   for (let i = 0; i < 6; i++) {
     await h.tick(800);
-    h.add(`burst-${i}`);
+    await h.add(`burst-${i}`);
   }
   await h.tick(200);
   assert.equal(h.calls.length, 2);
@@ -151,9 +151,9 @@ test("one in-flight call per channel, newer input invalidates the old action wit
     h.calls.push({ state, signal });
     return ++count === 1 ? pending.promise : outcome("respond");
   };
-  h.add("old");
+  await h.add("old");
   await h.tick(1000);
-  await h.session.run(h.key, () => h.add("new"));
+  await h.add("new");
   await h.tick(10_000);
   assert.equal(h.calls.length, 1);
   pending.resolve(outcome("respond"));
@@ -177,8 +177,8 @@ test("different channels can decide concurrently", async (t) => {
     h.calls.push({ state, signal });
     return pending.promise;
   };
-  h.add("a");
-  h.add("b", { ...h.channel, platform: "cli" });
+  await h.add("a");
+  await h.add("b", { ...h.channel, platform: "cli" });
   await h.tick(1000);
   assert.equal(h.calls.length, 2);
   pending.resolve(outcome("ignore"));
@@ -187,7 +187,7 @@ test("different channels can decide concurrently", async (t) => {
 
 test("wait repeatedly rechecks with capped exponential delays and new input resets the backoff", async (t) => {
   const h = harness(t, "wait");
-  h.add();
+  await h.add();
   await h.tick(1000);
   await h.tick(4999);
   assert.equal(h.calls.length, 1);
@@ -204,7 +204,7 @@ test("wait repeatedly rechecks with capped exponential delays and new input rese
     assert.equal(h.calls.at(-1).state.recheck, previous);
   }
   const previous = h.calls.length;
-  h.add("m2");
+  await h.add("m2");
   await h.tick(1000);
   assert.equal(h.calls.length, previous + 1);
   assert.equal(h.calls.at(-1).state.recheck, 0);
@@ -222,7 +222,7 @@ test("custom wait multiplier and cap control the repeated schedule", async (t) =
     recheckMultiplier: 1.5,
     maxRecheckMs: 200,
   });
-  h.add();
+  await h.add();
   await h.tick(1000);
   for (const delay of [100, 150, 200, 200]) {
     const previous = h.calls.length;
@@ -246,7 +246,7 @@ for (const [probabilities, delay] of [
       h.calls.push(state);
       return { ...outcome("wait"), probabilities };
     };
-    h.add();
+    await h.add();
     await h.tick(1000);
     assert.equal(h.generations[0].metadata.application.recheckDelayMs, delay);
     await h.tick(delay - 1);
@@ -263,7 +263,7 @@ for (const [probabilities, delay] of [
 for (const action of ["respond", "ignore"]) {
   test(`wait polling ends when a recheck decides ${action}`, async (t) => {
     const h = harness(t, "wait");
-    h.add();
+    await h.add();
     await h.tick(1000);
     h.decider.evaluate = async (state) => {
       h.calls.push({ state });
@@ -280,10 +280,10 @@ for (const action of ["respond", "ignore"]) {
 test("zero debounce starts judging without an intentional scheduling delay", async (t) => {
   const h = harness(t);
   h.buffer.settings.debounceMs = 0;
-  h.add("first");
+  await h.add("first");
   await h.tick(0);
   assert.equal(h.calls.length, 1);
-  h.add("second");
+  await h.add("second");
   await h.tick(0);
   assert.equal(h.calls.length, 2);
   assert.deepEqual(h.calls[1].state.ids, ["second"]);
@@ -297,10 +297,10 @@ test("zero debounce coalesces input received during an active call into one foll
     h.calls.push({ state, signal });
     return h.calls.length === 1 ? pending.promise : outcome("ignore");
   };
-  h.add("first");
+  await h.add("first");
   await h.tick(0);
-  h.add("second");
-  h.add("third");
+  await h.add("second");
+  await h.add("third");
   await h.tick(0);
   assert.equal(h.calls.length, 1);
   pending.resolve(outcome("ignore"));
@@ -316,28 +316,27 @@ test("zero debounce coalesces input received during an active call into one foll
 for (const action of ["keep", "restart", "stop", "wait"]) {
   test(`active generation: ${action} applies only after the decision`, async (t) => {
     const h = harness(t, action);
-    const turn = h.session.begin(h.key);
+    const turn = await begin(h.session, h.channel, "one");
+    h.cancels.length = 0;
     h.session.recordInput(h.key, turn, 42);
-    h.add();
+    await h.add();
     assert.equal(h.session.isCurrent(h.key, turn), true);
     assert.equal(h.cancels.length, 0);
     await h.tick(1000);
-    assert.equal(h.calls[0].state.assistant.inputThroughEventId, 42);
+    assert.equal(h.calls[0].state.assistant.inputThroughObservationId, 42);
     assert.equal(h.session.isCurrent(h.key, turn), action === "keep");
     assert.equal(h.starts.length, action === "restart" ? 1 : 0);
-    assert.equal(
-      h.cancels.length,
-      action === "keep" ? 0 : action === "restart" ? 1 : 2,
-    );
+    assert.equal(h.cancels.length, action === "keep" ? 0 : 2);
   });
 }
 
 test("a delivered or completed generation invalidates an in-flight decision", async (t) => {
   const h = harness(t);
-  const turn = h.session.begin(h.key);
+  const turn = await begin(h.session, h.channel, "one");
+  h.cancels.length = 0;
   const pending = deferred();
   h.decider.evaluate = () => pending.promise;
-  h.add();
+  await h.add();
   await h.tick(1000);
   h.session.recordDelivery(h.key, turn);
   h.session.settle(h.key, turn);
@@ -354,12 +353,13 @@ test("a delivered or completed generation invalidates an in-flight decision", as
 
 test("failure preserves current generation and does not automatically loop", async (t) => {
   const h = harness(t);
-  const turn = h.session.begin(h.key);
+  const turn = await begin(h.session, h.channel, "one");
+  h.cancels.length = 0;
   h.decider.evaluate = async () => {
     h.calls.push({});
     throw new Error("unavailable");
   };
-  h.add();
+  await h.add();
   await h.tick(1000);
   await h.tick(30_000);
   assert.equal(h.calls.length, 1);
@@ -367,7 +367,7 @@ test("failure preserves current generation and does not automatically loop", asy
   assert.equal(h.cancels.length, 0);
   assert.equal(h.generations[0].status, "FAILED");
   assert.equal(h.generations[0].metadata.application.reason, "failed");
-  h.add("retry-on-input");
+  await h.add("retry-on-input");
   await h.tick(1000);
   assert.equal(h.calls.length, 2);
 });
@@ -380,7 +380,7 @@ test("clear aborts a pending request and its late result cannot start generation
     signal = value;
     return pending.promise;
   };
-  h.add();
+  await h.add();
   await h.tick(1000);
   assert.equal(h.buffer.clear(h.channel), true);
   assert.equal(signal.aborted, true);
@@ -403,14 +403,14 @@ test("clear aborts a pending request and its late result cannot start generation
 
 test("disabled policy prevents both pending calls and applying an in-flight result", async (t) => {
   const h = harness(t, "respond");
-  h.add();
+  await h.add();
   h.policy.isEnabled = async () => false;
   await h.tick(1000);
   assert.equal(h.calls.length, 0);
   h.policy.isEnabled = async () => true;
   const pending = deferred();
   h.decider.evaluate = () => pending.promise;
-  h.add();
+  await h.add();
   await h.tick(1000);
   h.policy.isEnabled = async () => false;
   pending.resolve(outcome("respond"));
@@ -425,7 +425,7 @@ test("disabled policy prevents both pending calls and applying an in-flight resu
 
 test("each wait recheck is a separate completed decision generation", async (t) => {
   const h = harness(t, "wait");
-  h.add();
+  await h.add();
   await h.tick(1000);
   await h.tick(5000);
   assert.equal(h.generations.length, 2);
@@ -439,11 +439,12 @@ test("each wait recheck is a separate completed decision generation", async (t) 
 
 test("API abort and timeout are recorded without restarting the active chat", async (t) => {
   const h = harness(t);
-  const turn = h.session.begin(h.key);
+  const turn = await begin(h.session, h.channel, "one");
+  h.cancels.length = 0;
   h.decider.evaluate = async () => {
     throw new DOMException("timeout", "TimeoutError");
   };
-  h.add();
+  await h.add();
   await h.tick(1000);
   assert.equal(h.generations[0].status, "FAILED");
   assert.equal(h.generations[0].metadata.application.reason, "timeout");
@@ -453,7 +454,7 @@ test("API abort and timeout are recorded without restarting the active chat", as
         once: true,
       });
     });
-  h.add("cancelled-input");
+  await h.add("cancelled-input");
   await h.tick(1000);
   h.buffer.clear(h.channel);
   await flush();
@@ -470,9 +471,9 @@ test("new input during persistence does not inherit an old wait recheck delay", 
     await writing.promise;
     return save(...args);
   };
-  h.add();
+  await h.add();
   await h.tick(1000);
-  h.add("new-input");
+  await h.add("new-input");
   writing.resolve();
   await flush();
   await h.tick(1000);
@@ -481,11 +482,12 @@ test("new input during persistence does not inherit an old wait recheck delay", 
 
 test("successful API and failed action application have distinct statuses", async (t) => {
   const h = harness(t, "stop");
-  h.session.begin(h.key);
-  h.buffer.generationLifecycle.cancelActiveForChannel = async () => {
+  await begin(h.session, h.channel, "one");
+  h.cancels.length = 0;
+  h.session.generationLifecycle.cancelActiveForChannel = async () => {
     throw new Error("storage unavailable");
   };
-  h.add();
+  await h.add();
   await h.tick(1000);
   assert.equal(h.generations[0].status, "COMPLETED");
   assert.deepEqual(h.generations[0].metadata.application, {
@@ -494,4 +496,19 @@ test("successful API and failed action application have distinct statuses", asyn
   });
   assert.equal(h.generations[0].metadata.error.name, "Error");
   assert.equal(h.starts.length, 0);
+});
+
+test("waiting exposes detached channel identities and hides a settled decision", async (t) => {
+  const h = harness(t);
+  await h.add();
+  const [entry] = h.buffer.waiting();
+  assert.deepEqual(Object.keys(entry).sort(), [
+    "platform",
+    "platformChannelId",
+    "waitingId",
+  ]);
+  entry.platform = "cli";
+  assert.equal(h.buffer.waiting()[0].platform, "discord");
+  await h.tick(1000);
+  assert.deepEqual(h.buffer.waiting(), []);
 });

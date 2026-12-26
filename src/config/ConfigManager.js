@@ -68,7 +68,8 @@ class ConfigManager {
         );
       }
       this.config = config;
-      this.onLoad?.(this);
+      this.onLoad?.(this, previous);
+      if (previous) this.validateReload?.(this);
       if (previous) this.notifyChange(previous, this.config);
       return this.config;
     } catch (error) {

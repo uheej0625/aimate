@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -187,6 +187,7 @@ test("empty intervals, invalid/missing/partial usage and bounded pagination", as
 test("real Prisma SQLite data: read-only CLI, time/character/channel scope and no sensitive output", async () => {
   const directory = await mkdtemp(join(tmpdir(), "aimate-metrics-"));
   const filename = join(directory, "metrics.db");
+  await writeFile(filename, "");
   const url = `file:${filename}`;
   let client, database;
   try {

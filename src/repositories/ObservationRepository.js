@@ -2,26 +2,27 @@ import { prisma } from "../database/client.js";
 import { getRequiredCharacterId } from "../character/config.js";
 
 /**
- * Repository for immutable conversation event records.
+ * Repository for immutable conversation observation records.
  */
-export class EventRepository {
+export class ObservationRepository {
   constructor(configManager) {
+    this.configManager = configManager;
     this.characterId = getRequiredCharacterId(configManager);
   }
 
   async findLatestForMessage(tx, { characterId, platform, platformMessageId }) {
-    return await tx.event.findFirst({
+    return await tx.observation.findFirst({
       where: { characterId, platform, platformMessageId },
       orderBy: { id: "desc" },
     });
   }
 
-  async create(tx, eventData) {
-    return await tx.event.create({ data: eventData });
+  async create(tx, observationData) {
+    return await tx.observation.create({ data: observationData });
   }
 
   async findObservation(tx, identity) {
-    return await tx.event.findUnique({
+    return await tx.observation.findUnique({
       where: {
         characterId_platform_platformMessageId_observationKey: identity,
       },
@@ -43,13 +44,13 @@ export class EventRepository {
       message: { include: { author: { include: { user: true } } } },
     };
     return prisma.$transaction(async (tx) => {
-      const recent = await tx.event.findMany({
+      const recent = await tx.observation.findMany({
         where,
         include,
         orderBy: { id: "desc" },
         take: limit,
       });
-      const lastSent = await tx.event.findFirst({
+      const lastSent = await tx.observation.findFirst({
         where: {
           ...where,
           kind: "SENT",
@@ -60,35 +61,36 @@ export class EventRepository {
       });
       const references = [];
       for (const platformMessageId of replyIds) {
-        const event = await tx.event.findFirst({
+        const observation = await tx.observation.findFirst({
           where: { ...where, platformMessageId },
           include,
           orderBy: { id: "desc" },
         });
-        if (event) references.push(event);
+        if (observation) references.push(observation);
       }
-      const events = [
+      const observations = [
         ...new Map(
           [...recent, ...references, ...(lastSent ? [lastSent] : [])].map(
-            (event) => [event.id, event],
+            (observation) => [observation.id, observation],
           ),
         ).values(),
       ].sort((a, b) => a.id - b.id);
       return {
-        events: events.map(toSnapshot),
+        observations: observations.map(toSnapshot),
         lastSentId: lastSent?.id ?? null,
       };
     });
   }
 
   /** Freeze the observed history and pending range in one database transaction. */
-  async snapshot(channelId, rerollGenerationId = null) {
+  async snapshot(channelId, rerollGenerationId = null, botId) {
+    const historyLimit = this.configManager.get("conversation.historyLimit");
     const characterId = this.characterId;
     return await prisma.$transaction(async (tx) => {
       const state = await tx.conversationState.findUnique({
         where: { characterId_channelId: { characterId, channelId } },
       });
-      const fromExclusive = state?.handledThroughEventId ?? 0;
+      const fromExclusive = state?.handledThroughObservationId ?? 0;
       const visible = {
         OR: [
           { generationId: null },
@@ -99,7 +101,7 @@ export class EventRepository {
       const include = {
         message: { include: { author: { include: { user: true } } } },
       };
-      const history = await tx.event.findMany({
+      const history = await tx.observation.findMany({
         where: {
           characterId,
           channelId,
@@ -107,9 +109,11 @@ export class EventRepository {
           ...visible,
         },
         orderBy: { id: "desc" },
+        take: historyLimit ?? undefined,
         include,
       });
-      const pending = await tx.event.findMany({
+      // Never truncate this side: partial delivery can put unhandled input before a SENT.
+      const pending = await tx.observation.findMany({
         where: {
           characterId,
           channelId,
@@ -119,7 +123,7 @@ export class EventRepository {
         orderBy: { id: "asc" },
         include,
       });
-      const events = [...history.reverse(), ...pending].map(toSnapshot);
+      const observations = [...history.reverse(), ...pending].map(toSnapshot);
       let replay = null;
       if (rerollGenerationId) {
         const original = await tx.generation.findFirst({
@@ -132,14 +136,16 @@ export class EventRepository {
         });
         if (!original?.input)
           throw new Error("The original generation input is unavailable.");
-        replay = JSON.parse(original.input).eventSnapshot;
+        replay = JSON.parse(original.input).observationSnapshot;
         if (!replay)
-          throw new Error("The original generation has no event snapshot.");
+          throw new Error(
+            "The original generation has no observation snapshot.",
+          );
         const discarded = await tx.generation.findMany({
           where: {
             id: {
-              in: replay.events
-                .map((event) => event.generationId)
+              in: replay.observations
+                .map((observation) => observation.generationId)
                 .filter((id) => id !== null),
             },
             discardedAt: { not: null },
@@ -150,14 +156,30 @@ export class EventRepository {
         const discardedIds = new Set(
           discarded.map((generation) => generation.id),
         );
-        replay.events = replay.events.filter(
-          (event) => !discardedIds.has(event.generationId),
+        replay.observations = replay.observations.filter(
+          (observation) => !discardedIds.has(observation.generationId),
         );
       }
+      // Older replay inputs can straddle a SENT outside the selected history.
+      const boundary =
+        replay && historyLimit && botId
+          ? await tx.observation.findFirst({
+              where: {
+                characterId,
+                channelId,
+                ...visible,
+                kind: "SENT",
+                message: { author: { platformId: botId } },
+              },
+              orderBy: { id: "desc" },
+              select: { id: true },
+            })
+          : null;
       return {
+        lastSentId: boundary?.id,
         fromExclusive,
         throughInclusive: pending.at(-1)?.id ?? fromExclusive,
-        events,
+        observations,
         replay,
         rerollGenerationId,
       };
@@ -165,9 +187,9 @@ export class EventRepository {
   }
 }
 
-function toSnapshot({ message, ...event }) {
+function toSnapshot({ message, ...observation }) {
   return {
-    ...event,
+    ...observation,
     channelMessageNo: message?.channelMessageNo ?? null,
     sentAt: message?.sentAt ?? null,
     authorId: message?.authorId ?? null,

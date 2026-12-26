@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert";
-import { ChatGenerationLifecycle } from "../../src/chat/ChatGenerationLifecycle.js";
+import { ChatGenerationLifecycle } from "../../src/chat/generation/ChatGenerationLifecycle.js";
 
 test("ChatGenerationLifecycle records chat input messages", async () => {
   let recordedInput = null;
@@ -23,7 +23,7 @@ test("ChatGenerationLifecycle records chat input messages", async () => {
     {
       inputMessages: ["hello", "again"],
       messageIds: [1, 2],
-      eventSnapshot: undefined,
+      observationSnapshot: undefined,
     },
   ]);
 });

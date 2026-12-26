@@ -81,7 +81,7 @@ export function createDiscordConnection({
     },
     async activate() {
       connection.state = "active";
-      policy.start(() => app.messageHandler.stopDisabledConversations());
+      policy.start(() => app.stopDisabledConversations());
       logs.start();
     },
     stopInput() {

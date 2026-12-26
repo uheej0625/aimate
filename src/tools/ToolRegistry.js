@@ -143,10 +143,7 @@ export class ToolRegistry {
         )
       )
         return false;
-      if (tool.targetPlatform) {
-        const connection = context.connections?.get(tool.targetPlatform);
-        if (!connection?.canUseTool(tool, context)) return false;
-      }
+      if (tool.targetPlatform && !context.canUseTool?.(tool)) return false;
       if (
         tool.requires.includes("image") &&
         context.channelPort?.constraints?.attachments === false
@@ -181,7 +178,10 @@ export class ToolRegistry {
           description: toolDef.description,
           inputSchema: toolDef.inputSchema,
           execute: async (input, options = {}) => {
-            const abortSignal = options.abortSignal ?? context?.abortSignal;
+            const abortSignal =
+              options.abortSignal && context?.abortSignal
+                ? AbortSignal.any([context.abortSignal, options.abortSignal])
+                : (options.abortSignal ?? context?.abortSignal);
             return withLogContext(
               {
                 platform,
@@ -208,25 +208,15 @@ export class ToolRegistry {
                     );
                   }
                   abortSignal?.throwIfAborted();
-                  if (toolDef.targetPlatform) {
-                    const connection = context.connections?.get(
-                      toolDef.targetPlatform,
+                  if (toolDef.targetPlatform && !context.canUseTool?.(toolDef))
+                    throw new Error(
+                      "Tool target is unavailable or disallowed.",
                     );
-                    if (!connection?.canUseTool(toolDef, context))
-                      throw new Error(
-                        "Tool target is unavailable or disallowed.",
-                      );
-                  }
-                  const target = toolDef.targetPlatform
-                    ? context.connections.get(toolDef.targetPlatform)
-                    : null;
                   const result = await toolDef.execute(input ?? {}, {
-                    ...context,
-                    targetPlatform: toolDef.targetPlatform ?? platform,
-                    ...(target ? { platformClient: target.client } : {}),
+                    platform,
                     toolCallId: options.toolCallId,
-                    messages: options.messages,
                     abortSignal,
+                    ...context?.forTool?.(toolDef, abortSignal),
                   });
 
                   const cancelled = abortSignal?.aborted;

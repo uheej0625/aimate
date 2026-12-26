@@ -1,47 +1,43 @@
 import test from "node:test";
-import assert from "node:assert";
+import assert from "node:assert/strict";
 import { ToolExecutionContextFactory } from "../../src/tools/ToolExecutionContextFactory.js";
 
-test("ToolExecutionContextFactory creates explicit tool dependencies", () => {
-  const configManager = {
-    get: (key) => (key === "character" ? "fixture" : null),
-  };
-  const imageGenerator = {};
-  const generationRepository = {};
-  const messageActionService = {};
-  const channelPort = {
-    platform: "discord",
-    platformChannelId: "platform-channel",
-  };
-  const delivery = { isCurrent: () => true };
-  const platformClient = {};
-  const connections = new Map([["discord", { client: platformClient }]]);
-  const requestCreatedAt = new Date("2026-08-01T15:21:03.000Z");
+test("each tool receives only its scoped operation, never raw services or connections", async () => {
+  let received;
   const factory = new ToolExecutionContextFactory({
-    configManager,
-    imageGenerator,
-    generationRepository,
-    messageActionService,
-    connections,
+    configManager: { get: () => "fixture" },
+    messageActionService: {
+      reply(input, request) {
+        received = { input, request };
+      },
+    },
+    connections: new Map([
+      ["discord", { client: { user: {} }, canUseTool: () => true }],
+    ]),
   });
-
   const context = factory.create({
-    platform: "discord",
-    channel: { id: "channel-1" },
-    requestCreatedAt,
-    channelPort,
+    platform: "cli",
+    channel: { id: "channel" },
     generationId: 42,
-    delivery,
   });
-
-  assert.strictEqual(context.platformClient, platformClient);
-  assert.strictEqual(context.imageGenerator, imageGenerator);
-  assert.strictEqual(context.generationRepository, generationRepository);
-  assert.strictEqual(context.messageActionService, messageActionService);
-  assert.strictEqual(context.channelPort, channelPort);
-  assert.strictEqual(context.generationId, 42);
-  assert.strictEqual(context.delivery, delivery);
-  assert.strictEqual(context.requestCreatedAt, requestCreatedAt);
-  assert.strictEqual(context.characterId, "fixture");
-  assert.ok(!Object.hasOwn(context, "ai"));
+  const signal = new AbortController().signal;
+  for (const [name, keys] of Object.entries({
+    get_current_time: [],
+    unknown: [],
+    reply: ["reply"],
+    react: ["react"],
+    list_members: ["listMembers"],
+    get_member_status: ["getStatus"],
+    set_discord_status: ["setStatus"],
+    set_discord_activity: ["setActivities"],
+    generate_photo: ["characterId", "generateImage"],
+  })) {
+    const bound = context.forTool({ name, targetPlatform: "discord" }, signal);
+    assert.deepEqual(Object.keys(bound), keys);
+  }
+  context.forTool({ name: "reply" }, signal).reply("text");
+  assert.equal(received.request.characterId, "fixture");
+  assert.equal(received.request.generationId, 42);
+  assert.equal(received.request.abortSignal, signal);
+  assert.equal(received.input, "text");
 });

@@ -13,23 +13,32 @@ export class ConversationBuffer {
    */
   constructor(chatFlow, configManager, conversationSession) {
     this.chatFlow = chatFlow;
-    this.configManager = configManager;
     this.conversationSession = conversationSession;
     this.buffers = new Map();
-    this.BUFFER_TIMEOUT = this.configManager.get("conversation.bufferTimeout");
+    this.timeoutMs = configManager.get("conversation.bufferTimeout") ?? 5000;
   }
 
-  /**
-   * Add a request to the buffer.
-   * @param {import('../application/contracts.js').ConversationRequest} request
-   */
-  async add(request) {
-    if (request.turnId) return this.schedule(request);
-    const key = this.conversationSession.key(request.channelPort);
-    return await this.conversationSession.run(key, () =>
-      this.schedule({
-        ...request,
-        turnId: this.conversationSession.begin(key),
+  async add(input, scope) {
+    const request = await scope.replace(input, input.receivedAt);
+    if (!request) return;
+    try {
+      this.schedule(request);
+    } catch (error) {
+      this.conversationSession.settle(
+        this.conversationSession.key(input.channelPort),
+        request.turnId,
+      );
+      throw error;
+    }
+  }
+
+  waiting() {
+    return Array.from(
+      this.buffers.values(),
+      ({ platform, platformChannelId, turnId }) => ({
+        platform,
+        platformChannelId,
+        waitingId: turnId,
       }),
     );
   }
@@ -48,7 +57,7 @@ export class ConversationBuffer {
         ...fields,
         event: "buffer.scheduled",
         replaced: this.buffers.has(key),
-        timeoutMs: this.BUFFER_TIMEOUT,
+        timeoutMs: this.timeoutMs,
       },
       "Conversation buffer scheduled",
     );
@@ -81,9 +90,9 @@ export class ConversationBuffer {
           );
         },
       );
-    }, this.BUFFER_TIMEOUT);
+    }, this.timeoutMs);
 
-    this.buffers.set(key, { timer, turnId: request.turnId });
+    this.buffers.set(key, { timer, ...fields });
   }
 
   /**

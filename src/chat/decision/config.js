@@ -22,6 +22,12 @@ export function validateConversationConfig(configManager, credentials) {
       "conversation.responseMode must be buffer or decision.",
     );
   if (mode === "buffer") return;
+  const overrides = configManager.get("conversation.decision");
+  if (
+    overrides !== undefined &&
+    (!overrides || typeof overrides !== "object" || Array.isArray(overrides))
+  )
+    throw new ConfigurationError("conversation.decision must be a mapping.");
   const settings = getDecisionSettings(configManager);
   if (!Number.isSafeInteger(settings.debounceMs) || settings.debounceMs < 0)
     throw new ConfigurationError(

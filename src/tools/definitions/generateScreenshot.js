@@ -1,5 +1,4 @@
 import { jsonSchema } from "ai";
-import { executeImageGenerationTool } from "../ImageGenerationToolRunner.js";
 
 /** @type {import('../ToolRegistry.js').ToolDef} */
 export default {
@@ -43,7 +42,7 @@ export default {
    * @param {Object} context
    */
   execute: async (args, context) => {
-    return executeImageGenerationTool(args, context, {
+    return context.generateImage(args, {
       toolName: "generate_screenshot",
       templateFile: "screenshot.md",
       describe: (toolArgs) =>

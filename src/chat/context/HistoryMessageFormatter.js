@@ -1,4 +1,4 @@
-import { discordImageAttachments } from "./DiscordImageAttachments.js";
+import { discordImageAttachments } from "../../messages/DiscordImageAttachments.js";
 
 /**
  * Converts persisted message records into model-ready history messages.

@@ -1,13 +1,14 @@
 import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 // Never inherit an operator's database URL or read private character content.
 const directory = await mkdtemp(path.join(tmpdir(), "aimate-recovery-"));
 const databaseUrl = `file:${path.join(directory, "recovery.db")}`;
+await writeFile(path.join(directory, "recovery.db"), "");
 execFileSync(
   process.execPath,
   [
@@ -36,7 +37,7 @@ after(async () => {
 });
 beforeEach(async () => {
   await prisma.messageAction.deleteMany();
-  await prisma.event.deleteMany();
+  await prisma.observation.deleteMany();
   await prisma.message.deleteMany();
   await prisma.conversationState.deleteMany();
   await prisma.generation.deleteMany();
@@ -97,7 +98,9 @@ function hostFor(
 }
 
 test("startup reconciles every unfinished type before input, preserving receipts, terminal rows and cursor", async (t) => {
-  const input = JSON.stringify({ eventSnapshot: { throughInclusive: 999 } });
+  const input = JSON.stringify({
+    observationSnapshot: { throughInclusive: 999 },
+  });
   const originals = [];
   for (const status of ["PENDING", "PROCESSING", "GENERATED"])
     for (const type of ["CHAT", "IMAGE", "DECISION"])
@@ -137,7 +140,7 @@ test("startup reconciles every unfinished type before input, preserving receipts
       generationId: originals[2].id,
     },
   });
-  const event = await prisma.event.create({
+  const observation = await prisma.observation.create({
     data: {
       channelId: channel.id,
       characterId: "selected",
@@ -160,7 +163,7 @@ test("startup reconciles every unfinished type before input, preserving receipts
     data: {
       characterId: "selected",
       channelId: channel.id,
-      handledThroughEventId: event.id,
+      handledThroughObservationId: observation.id,
     },
   });
   let opened = false;
@@ -212,7 +215,7 @@ test("startup reconciles every unfinished type before input, preserving receipts
       original,
     );
   assert.deepEqual(await prisma.message.findMany(), [sent]);
-  assert.deepEqual(await prisma.event.findMany(), [event]);
+  assert.deepEqual(await prisma.observation.findMany(), [observation]);
   assert.deepEqual(await prisma.messageAction.findMany(), [action]);
   assert.deepEqual(await prisma.conversationState.findMany(), [state]);
   const recovered = await prisma.generation.findMany();

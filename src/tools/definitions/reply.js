@@ -15,6 +15,5 @@ export default {
     required: ["targetMessageNo", "text"],
     additionalProperties: false,
   }),
-  execute: (input, context) =>
-    context.messageActionService.reply(input, context),
+  execute: (input, context) => context.reply(input),
 };

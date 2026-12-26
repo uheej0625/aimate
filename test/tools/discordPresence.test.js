@@ -1,3 +1,4 @@
+import { ToolExecutionContextFactory } from "../../src/tools/ToolExecutionContextFactory.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Client, ClientUser, GatewayOpcodes } from "discord.js";
@@ -6,7 +7,10 @@ import activityTool from "../../src/tools/definitions/setDiscordActivity.js";
 import { ToolRegistry } from "../../src/tools/ToolRegistry.js";
 
 const connected = (client) =>
-  new Map([["discord", { client, canUseTool: () => true }]]);
+  new ToolExecutionContextFactory({
+    configManager: { get: () => "fixture" },
+    connections: new Map([["discord", { client, canUseTool: () => true }]]),
+  }).create({ platform: "discord" });
 
 function fixture() {
   const client = new Client({ intents: [] });
@@ -18,10 +22,7 @@ function fixture() {
   return {
     client,
     packets,
-    tools: registry.createToolSet("discord", {
-      platformClient: client,
-      connections: connected(client),
-    }),
+    tools: registry.createToolSet("discord", connected(client)),
   };
 }
 
@@ -130,8 +131,9 @@ test("invalid status, streaming and unsupported fields never send a presence upd
 test("both presence tools report missing clients and SDK failures", async () => {
   const registry = new ToolRegistry({ get: () => undefined });
   registry.registerAll([statusTool, activityTool]);
-  const tools = registry.createToolSet("discord", {
-    connections: connected({
+  const tools = registry.createToolSet(
+    "discord",
+    connected({
       user: {
         setStatus() {
           throw new Error("gateway failed");
@@ -141,17 +143,7 @@ test("both presence tools report missing clients and SDK failures", async () => 
         },
       },
     }),
-    platformClient: {
-      user: {
-        setPresence() {
-          throw new Error("gateway failed");
-        },
-        setStatus() {
-          throw new Error("gateway failed");
-        },
-      },
-    },
-  });
+  );
   for (const [definition, input] of [
     [statusTool, { status: "online" }],
     [activityTool, { activities: [] }],
@@ -166,9 +158,7 @@ test("both presence tools report missing clients and SDK failures", async () => 
 test("directory loading exposes separate status and activity tools only on Discord", async () => {
   const registry = new ToolRegistry({ get: () => undefined });
   await registry.loadFromDirectory();
-  const discord = registry.createToolSet("discord", {
-    connections: connected({ user: {} }),
-  });
+  const discord = registry.createToolSet("discord", connected({ user: {} }));
   const cli = registry.createToolSet("cli", {});
   assert.ok(discord.set_discord_status);
   assert.ok(discord.set_discord_activity);

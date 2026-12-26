@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert";
-import { ChatGenerationAbortRegistry } from "../../src/chat/ChatGenerationAbortRegistry.js";
+import { ChatGenerationAbortRegistry } from "../../src/chat/generation/ChatGenerationAbortRegistry.js";
 
 test("ChatGenerationAbortRegistry aborts all active generations without removing newer ones", () => {
   const registry = new ChatGenerationAbortRegistry();

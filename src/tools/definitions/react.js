@@ -15,6 +15,5 @@ export default {
     required: ["targetMessageNo", "emoji"],
     additionalProperties: false,
   }),
-  execute: (input, context) =>
-    context.messageActionService.react(input, context),
+  execute: (input, context) => context.react(input),
 };

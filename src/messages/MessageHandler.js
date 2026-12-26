@@ -6,44 +6,18 @@ const logger = createLogger("MessageHandler");
 export class MessageHandler {
   constructor(
     messageService,
-    generationLifecycle,
     conversationBuffer,
     channelRepository,
-    generationAbortRegistry,
     conversationSession,
     conversationPolicy = null,
   ) {
     Object.assign(this, {
       messageService,
-      generationLifecycle,
       conversationBuffer,
       channelRepository,
-      generationAbortRegistry,
       conversationSession,
       conversationPolicy,
     });
-  }
-
-  async stopDisabledConversations() {
-    const session = this.conversationSession;
-    for (const key of [...session.states.keys()]) {
-      if (!session.isWatching(key)) continue;
-      const [platform, platformChannelId] = JSON.parse(key);
-      const channel = { platform, platformChannelId };
-      await session.run(key, async () => {
-        if (await this.conversationPolicy.isEnabled(channel)) return;
-        this.conversationBuffer.clear(channel);
-        session.stop(key);
-        const record = await this.channelRepository.findByPlatformId(
-          platform,
-          platformChannelId,
-        );
-        if (record) {
-          this.generationAbortRegistry.abortChannel(record.id);
-          await this.generationLifecycle.cancelActiveForChannel(record.id);
-        }
-      });
-    }
   }
 
   handle(event) {
@@ -77,8 +51,8 @@ export class MessageHandler {
       },
       "Message event received",
     );
-    return await session.run(key, async () => {
-      if (this.closed) return { changed: false };
+    return await session.run(key, async (scope) => {
+      if (this.closed || !session.accepts(channel)) return { changed: false };
       logger.debug(
         { event: "message.processing", queueWaitMs: elapsedMs(startedAt) },
         "Message event dequeued",
@@ -123,7 +97,7 @@ export class MessageHandler {
           let changed = false;
           let observedChanged = false;
           let shouldRespond = false;
-          let decisionMessage;
+          let candidateMessage;
           let deletedCount = 0;
           if (kind === "DELETE") {
             const result = await this.messageService.deleteMessages(
@@ -146,7 +120,7 @@ export class MessageHandler {
           } else if (kind === "CREATE" || kind === "UPDATE") {
             // Lazy platform hydration stays inside the receive-order queue.
             const message = event.message ?? (await event.loadMessage());
-            decisionMessage = message;
+            candidateMessage = message;
             platformMessageId = message.platformMessageId;
             if (message.author.platformUserId === botId) {
               logger.debug(
@@ -202,40 +176,22 @@ export class MessageHandler {
           ) {
             shouldRespond = false;
           }
-          if (shouldRespond && this.conversationBuffer.mode === "decision") {
-            session.observe(key, receivedAt);
-            this.conversationBuffer.add({
-              channelPort: channel,
-              channelRecord,
-              internalChannelId: channelRecord.id,
-              botId,
-              message: decisionMessage,
-              changedMessageIds:
-                kind === "DELETE"
-                  ? event.platformMessageIds
-                  : [platformMessageId],
-            });
-          } else if (shouldRespond) {
-            const turnId = session.begin(key, receivedAt);
-            logger.debug(
-              { event: "conversation.turn.started", turnId },
-              "Conversation turn started",
-            );
-            this.generationAbortRegistry.abortChannel(channelRecord.id);
-            try {
-              await this.generationLifecycle.cancelActiveForChannel(
-                channelRecord.id,
-              );
-              await this.conversationBuffer.add({
+          if (shouldRespond && session.accepts(channel)) {
+            await this.conversationBuffer.add(
+              {
                 channelPort: channel,
+                channelRecord,
                 internalChannelId: channelRecord.id,
                 botId,
-                turnId,
-              });
-            } catch (error) {
-              session.settle(key, turnId);
-              throw error;
-            }
+                receivedAt,
+                message: candidateMessage,
+                changedMessageIds:
+                  kind === "DELETE"
+                    ? event.platformMessageIds
+                    : [platformMessageId],
+              },
+              scope,
+            );
           }
           logger.debug(
             {

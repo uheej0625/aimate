@@ -34,7 +34,7 @@ function harness() {
         channelId: "channel",
         characterId: "fixture",
         input: JSON.stringify({
-          eventSnapshot: { events: [{ channelMessageNo: 11 }] },
+          observationSnapshot: { observations: [{ channelMessageNo: 11 }] },
         }),
       }),
     },
@@ -160,7 +160,7 @@ test("guessing a stored but unobserved reference cannot trigger an action", asyn
   const find = h.dependencies.generationRepository.findById;
   h.dependencies.generationRepository.findById = async () => ({
     ...(await find()),
-    input: JSON.stringify({ eventSnapshot: { events: [] } }),
+    input: JSON.stringify({ observationSnapshot: { observations: [] } }),
   });
   await assert.rejects(
     h.service.reply(input, h.context),

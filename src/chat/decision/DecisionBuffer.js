@@ -20,7 +20,6 @@ function firstRecheckDelay(baseDelay, probabilities) {
 
 /** One decision per channel, outside the receive-order queue. */
 export class DecisionBuffer {
-  mode = "decision";
   buffers = new Map();
   tasks = new Set();
 
@@ -30,8 +29,6 @@ export class DecisionBuffer {
     contextBuilder,
     decider,
     settings,
-    generationAbortRegistry,
-    generationLifecycle,
     generationRepository,
     conversationPolicy,
   }) {
@@ -41,14 +38,13 @@ export class DecisionBuffer {
       contextBuilder,
       decider,
       settings,
-      generationAbortRegistry,
-      generationLifecycle,
       generationRepository,
       conversationPolicy,
     });
   }
 
-  add(request) {
+  add(request, scope) {
+    scope.observe(request);
     const key = this.conversationSession.key(request.channelPort);
     let entry = this.buffers.get(key);
     if (!entry) {
@@ -56,7 +52,7 @@ export class DecisionBuffer {
         revision: 0,
         ids: new Set(),
         metadata: new Map(),
-        throughEventId: 0,
+        throughObservationId: 0,
         omitted: 0,
       };
       this.buffers.set(key, entry);
@@ -115,22 +111,22 @@ export class DecisionBuffer {
     entry.running = true;
     entry.controller = new AbortController();
     const session = this.conversationSession;
-    let retryDelay;
     let revision = entry.revision;
     let generation, result, failure;
     let application = { applied: false, reason: "cancelled" };
     const startedAt = performance.now();
     try {
-      const snapshot = await session.run(key, async () => {
-        if (!(await this.enabled(key, entry))) return null;
+      const snapshot = await session.run(key, async (scope) => {
+        if (!(await this.#enabled(key, entry, scope))) return null;
         revision = entry.revision;
         entry.firstAt = null;
         return {
+          revision,
           assistant: session.decisionState(key),
           batch: {
             ids: new Set(entry.ids),
             metadata: new Map(entry.metadata),
-            throughEventId: entry.throughEventId,
+            throughObservationId: entry.throughObservationId,
             rechecks: entry.rechecks,
             lastAt: entry.lastAt,
             omitted: entry.omitted,
@@ -153,7 +149,7 @@ export class DecisionBuffer {
         status: "PROCESSING",
         input: JSON.stringify({
           state: context.state,
-          throughEventId: context.throughEventId,
+          throughObservationId: context.throughObservationId,
         }),
       });
       result = await this.decider.evaluate(
@@ -164,74 +160,18 @@ export class DecisionBuffer {
             apiRequest,
           }),
       );
-      const { action } = result;
-      const next = await session.run(key, async () => {
-        if (!(await this.enabled(key, entry))) {
-          application.reason = entry.cancelReason ?? "cancelled";
-          return null;
-        }
-        if (
-          entry.revision !== revision ||
-          JSON.stringify(session.decisionState(key)) !==
-            JSON.stringify(snapshot.assistant)
-        ) {
-          application.reason =
-            entry.revision !== revision ? "new_input" : "assistant_changed";
-          entry.firstAt ??= performance.now();
-          logger.debug(
-            {
-              event: "decision.stale",
-              channelId: entry.request.internalChannelId,
-            },
-            "Stale decision discarded",
-          );
-          return null;
-        }
-        application.reason = "apply_failed";
-        entry.dirty = false;
-        const { request, assistant } = snapshot;
-        if (["stop", "wait"].includes(action) && assistant.active) {
-          session.settle(key, assistant.turnId);
-          this.generationAbortRegistry.abortChannel(request.internalChannelId);
-          await this.generationLifecycle.cancelActiveForChannel(
-            request.internalChannelId,
-          );
-        }
-        if (action === "wait") {
-          const { recheckMs, maxRecheckMs, recheckMultiplier } = this.settings;
-          retryDelay = Math.min(
-            maxRecheckMs,
-            Math.ceil(recheckMs * recheckMultiplier ** entry.rechecks),
-          );
-          if (entry.rechecks === 0)
-            retryDelay = firstRecheckDelay(retryDelay, result.probabilities);
-          entry.rechecks += 1;
-          entry.dirty = true;
-          application = {
-            applied: true,
-            reason: null,
-            recheckDelayMs: retryDelay,
-          };
-          return null;
-        }
-        // This cursor only belongs to decisions, not generation/input persistence.
-        entry.throughEventId = context.throughEventId;
-        entry.ids.clear();
-        entry.omitted = 0;
-        if (["respond", "restart"].includes(action)) {
-          const turnId = session.begin(key);
-          this.generationAbortRegistry.abortChannel(request.internalChannelId);
-          application = { applied: true, reason: null, turnId };
-          return {
-            channelPort: request.channelPort,
-            internalChannelId: request.internalChannelId,
-            botId: request.botId,
-            turnId,
-          };
-        }
-        application = { applied: true, reason: null };
-        return null;
-      });
+      application.reason = "apply_failed";
+      const { next, outcome } = await session.run(key, (scope) =>
+        this.#apply(
+          scope,
+          key,
+          entry,
+          snapshot,
+          context.throughObservationId,
+          result,
+        ),
+      );
+      application = outcome;
       if (next)
         void this.chatFlow
           .execute(next)
@@ -250,57 +190,127 @@ export class DecisionBuffer {
         if (entry.revision === revision) entry.dirty = false;
       }
     } finally {
-      if (generation) {
-        try {
-          await this.generationRepository.updateDetailsAndStatusIfCurrent(
-            generation.id,
-            ["PROCESSING", "CANCELLED"],
-            result
-              ? "COMPLETED"
-              : entry.controller.signal.aborted
-                ? "CANCELLED"
-                : "FAILED",
-            {
-              output: result
-                ? JSON.stringify({
-                    action: result.action,
-                    probabilities: result.probabilities,
-                  })
-                : undefined,
-              apiResponse: result?.apiResponse,
-              metadata: {
-                provider: this.decider.settings.provider,
-                model: this.decider.settings.model,
-                usage: result?.usage,
-                durationMs: result?.durationMs ?? performance.now() - startedAt,
-                application,
-                error: failure,
-                timings: { completedAt: new Date().toISOString() },
-              },
-            },
-          );
-        } catch (error) {
-          logger.warn(
-            {
-              event: "decision.persistence.failed",
-              generationId: generation.id,
-              channelId: entry.request.internalChannelId,
-              errorType: error.name,
-            },
-            "Failed to persist decision outcome",
-          );
-        }
-      }
+      if (generation)
+        await this.#recordOutcome({
+          entry,
+          generation,
+          result,
+          failure,
+          application,
+          startedAt,
+        });
       entry.running = false;
       this.schedule(
         key,
         entry,
-        entry.revision === revision ? retryDelay : undefined,
+        entry.revision === revision ? application.recheckDelayMs : undefined,
       );
     }
   }
 
-  async enabled(key, entry) {
+  /** Revalidate after the policy read, then apply exactly one decision in the channel queue. */
+  async #apply(scope, key, entry, snapshot, throughObservationId, result) {
+    const skipped = (reason) => ({ outcome: { applied: false, reason } });
+    if (!(await this.#enabled(key, entry, scope)))
+      return skipped(entry.cancelReason ?? "cancelled");
+    const { revision, assistant, request } = snapshot;
+    if (
+      entry.revision !== revision ||
+      !this.conversationSession.matches(key, assistant)
+    ) {
+      entry.firstAt ??= performance.now();
+      logger.debug(
+        { event: "decision.stale", channelId: request.internalChannelId },
+        "Stale decision discarded",
+      );
+      return skipped(
+        entry.revision !== revision ? "new_input" : "assistant_changed",
+      );
+    }
+
+    const { action } = result;
+    const outcome = { applied: true, reason: null };
+    entry.dirty = false;
+    if (action === "wait" || action === "stop") await scope.interrupt();
+    const next =
+      action === "respond" || action === "restart"
+        ? await scope.replace(request)
+        : null;
+    if (this.buffers.get(key) !== entry || entry.controller.signal.aborted)
+      return skipped(entry.cancelReason ?? "cancelled");
+
+    if (action === "wait") {
+      const { recheckMs, maxRecheckMs, recheckMultiplier } = this.settings;
+      const delay = Math.min(
+        maxRecheckMs,
+        Math.ceil(recheckMs * recheckMultiplier ** entry.rechecks),
+      );
+      outcome.recheckDelayMs =
+        entry.rechecks === 0
+          ? firstRecheckDelay(delay, result.probabilities)
+          : delay;
+      entry.rechecks++;
+      entry.dirty = true;
+    } else {
+      // The decision cursor never acknowledges CHAT inputs.
+      entry.throughObservationId = throughObservationId;
+      entry.ids.clear();
+      entry.omitted = 0;
+      if (next) outcome.turnId = next.turnId;
+    }
+    return { next, outcome };
+  }
+
+  async #recordOutcome({
+    entry,
+    generation,
+    result,
+    failure,
+    application,
+    startedAt,
+  }) {
+    try {
+      await this.generationRepository.updateDetailsAndStatusIfCurrent(
+        generation.id,
+        ["PROCESSING", "CANCELLED"],
+        result
+          ? "COMPLETED"
+          : entry.controller.signal.aborted
+            ? "CANCELLED"
+            : "FAILED",
+        {
+          output: result
+            ? JSON.stringify({
+                action: result.action,
+                probabilities: result.probabilities,
+              })
+            : undefined,
+          apiResponse: result?.apiResponse,
+          metadata: {
+            provider: this.decider.settings.provider,
+            model: this.decider.settings.model,
+            usage: result?.usage,
+            durationMs: result?.durationMs ?? performance.now() - startedAt,
+            application,
+            error: failure,
+            timings: { completedAt: new Date().toISOString() },
+          },
+        },
+      );
+    } catch (error) {
+      logger.warn(
+        {
+          event: "decision.persistence.failed",
+          generationId: generation.id,
+          channelId: entry.request.internalChannelId,
+          errorType: error.name,
+        },
+        "Failed to persist decision outcome",
+      );
+    }
+  }
+
+  async #enabled(key, entry, scope) {
     if (this.buffers.get(key) !== entry || entry.controller.signal.aborted)
       return false;
     if (
@@ -308,6 +318,7 @@ export class DecisionBuffer {
       !(await this.conversationPolicy.isEnabled(entry.request.channelPort))
     ) {
       this.clear(entry.request.channelPort, "channel_disabled");
+      await scope.close();
       return false;
     }
     return this.buffers.get(key) === entry && !entry.controller.signal.aborted;
@@ -323,6 +334,20 @@ export class DecisionBuffer {
       },
       "Decision failed; awaiting new input",
     );
+  }
+
+  waiting() {
+    const pending = [];
+    for (const [key, entry] of this.buffers) {
+      if (!entry.dirty && !entry.running) continue;
+      const { platform, platformChannelId } = entry.request.channelPort;
+      pending.push({
+        platform,
+        platformChannelId,
+        waitingId: `decision:${key}:${entry.revision}`,
+      });
+    }
+    return pending;
   }
 
   has(channel) {

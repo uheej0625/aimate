@@ -40,8 +40,8 @@ export default {
     required: ["activities"],
     additionalProperties: false,
   }),
-  execute: async (args, { platformClient: client }) => {
-    if (!client?.user) {
+  execute: async (args, { setActivities }) => {
+    if (!setActivities) {
       return { error: "Discord 클라이언트를 찾을 수 없습니다." };
     }
     if (
@@ -67,7 +67,7 @@ export default {
       name: type === "CUSTOM" ? "Custom Status" : name,
       ...(type === "CUSTOM" ? { state: name } : {}),
     }));
-    client.user.setPresence({ activities });
+    await setActivities(activities);
     return { success: true, activities: args.activities };
   },
 };

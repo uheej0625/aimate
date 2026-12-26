@@ -1,3 +1,4 @@
+import { testSession } from "../helpers/turns.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -8,6 +9,7 @@ import path from "node:path";
 // Set the DB URL before importing any repositories. Never touch the service DB.
 const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "aimate-vision-"));
 process.env.DATABASE_URL = `file:${path.join(tempDir, "vision.db")}`;
+await fs.writeFile(path.join(tempDir, "vision.db"), "");
 execFileSync(
   process.execPath,
   [
@@ -39,11 +41,13 @@ const { ServerRepository } = await import(
 const { MessageRepository } = await import(
   "../../src/repositories/MessageRepository.js"
 );
-const { EventRepository } = await import(
-  "../../src/repositories/EventRepository.js"
+const { ObservationRepository } = await import(
+  "../../src/repositories/ObservationRepository.js"
 );
 const { MessageService } = await import("../../src/messages/MessageService.js");
-const { HistoryService } = await import("../../src/messages/HistoryService.js");
+const { HistoryService } = await import(
+  "../../src/chat/context/HistoryService.js"
+);
 const { SequenceBuilder } = await import(
   "../../src/chat/context/SequenceBuilder.js"
 );
@@ -51,9 +55,6 @@ const { ChatContextPreparer } = await import(
   "../../src/chat/context/ChatContextPreparer.js"
 );
 const { MessageHandler } = await import("../../src/messages/MessageHandler.js");
-const { ConversationSession } = await import(
-  "../../src/chat/ConversationSession.js"
-);
 const { DecisionContext } = await import(
   "../../src/chat/decision/DecisionContext.js"
 );
@@ -73,7 +74,7 @@ const config = (character) => ({
 });
 function harness(character) {
   const cfg = config(character);
-  const events = new EventRepository(cfg);
+  const observations = new ObservationRepository(cfg);
   const messages = new MessageRepository(cfg);
   const service = new MessageService(
     new UserRepository(),
@@ -81,10 +82,10 @@ function harness(character) {
     new ChannelRepository(),
     new ServerRepository(),
     messages,
-    events,
+    observations,
     cfg,
   );
-  const history = new HistoryService(events, messages);
+  const history = new HistoryService(observations, messages);
   const builder = new SequenceBuilder(
     {
       buildContext: async () => ({
@@ -99,7 +100,7 @@ function harness(character) {
   return {
     service,
     history,
-    events,
+    observations,
     preparer: new ChatContextPreparer(history, cfg, builder),
   };
 }
@@ -131,16 +132,13 @@ test("Discord attachment-only input is accepted, snapshotted, visible to Decisio
   const h = harness("vision-a");
   const queued = [];
   const channel = { platform: "discord", platformChannelId: "channel" };
-  const session = new ConversationSession();
+  const session = testSession();
   const handler = new MessageHandler(
     h.service,
-    { cancelActiveForChannel: async () => {} },
     {
-      mode: "decision",
       add: (request) => queued.push(request),
     },
     new ChannelRepository(),
-    { abortChannel: () => {} },
     session,
     { isEnabled: async () => true },
   );
@@ -153,7 +151,7 @@ test("Discord attachment-only input is accepted, snapshotted, visible to Decisio
       platform_platformId: { platform: "discord", platformId: "channel" },
     },
   });
-  const observed = await prisma.event.findFirst({
+  const observed = await prisma.observation.findFirst({
     where: { characterId: "vision-a" },
   });
   assert.equal(observed.snapshotContent, "");
@@ -166,7 +164,9 @@ test("Discord attachment-only input is accepted, snapshotted, visible to Decisio
     "bot",
     channelRecord,
   );
-  assert.deepEqual(prepared.eventSnapshot.inputEventIds, [observed.id]);
+  assert.deepEqual(prepared.observationSnapshot.inputObservationIds, [
+    observed.id,
+  ]);
   assert.match(prepared.inputMessages[0], /첨부파일 1개/);
   const imageMessage = prepared.context.find(
     (item) => item.imageInputs?.length,
@@ -183,11 +183,11 @@ test("Discord attachment-only input is accepted, snapshotted, visible to Decisio
   assert.deepEqual(sdkImage.content[1].data.data, png);
   assert.match(sdkImage.content[0].text, /\[12:34\]/);
   assert.doesNotMatch(
-    JSON.stringify(prepared.eventSnapshot),
+    JSON.stringify(prepared.observationSnapshot),
     /base64|"type":"Buffer"/,
   );
   const decision = new DecisionContext(
-    h.events,
+    h.observations,
     {
       maxContextMessages: 20,
       maxContextTokens: 4000,
@@ -202,19 +202,20 @@ test("Discord attachment-only input is accepted, snapshotted, visible to Decisio
     {
       ids: new Set([message.platformMessageId]),
       metadata: new Map(),
-      throughEventId: 0,
+      throughObservationId: 0,
       lastAt: performance.now(),
       rechecks: 0,
       omitted: 0,
     },
-    { active: false, inputThroughEventId: 0 },
+    { active: false, inputThroughObservationId: 0 },
     new AbortController().signal,
   );
   assert.ok(state.messages[0].tags.includes("첨부"));
   assert.ok(state.messages[0].tags.includes("새 입력"));
 
   // The ordinary buffer path also accepts empty text without special casing it.
-  handler.conversationBuffer.mode = "buffer";
+  handler.conversationBuffer.add = async (input, scope) =>
+    queued.push(await scope.replace(input, input.receivedAt));
   await handler.handle({
     kind: "CREATE",
     message: discordMessage({ id: "buffer-image" }),
@@ -242,7 +243,7 @@ test("edits, unobserved updates, deletion and reroll use each character's immuta
       channelId: channel.id,
       type: "CHAT",
       status: "COMPLETED",
-      input: JSON.stringify({ eventSnapshot: first.eventSnapshot }),
+      input: JSON.stringify({ observationSnapshot: first.observationSnapshot }),
     },
   });
   const edited = {
@@ -291,16 +292,16 @@ test("edits, unobserved updates, deletion and reroll use each character's immuta
     attachment().url,
   );
   assert.ok(
-    replayed.eventSnapshot.inputEventIds.includes(
-      first.eventSnapshot.events[0].id,
+    replayed.observationSnapshot.inputObservationIds.includes(
+      first.observationSnapshot.observations[0].id,
     ),
   );
   assert.deepEqual(
     JSON.parse(
       (await prisma.generation.findUnique({ where: { id: generation.id } }))
         .input,
-    ).eventSnapshot,
-    JSON.parse(JSON.stringify(first.eventSnapshot)),
+    ).observationSnapshot,
+    JSON.parse(JSON.stringify(first.observationSnapshot)),
   );
 });
 
@@ -316,7 +317,7 @@ test("historical attachment reads provide context without becoming new input", a
   });
   const prepared = await h.preparer.prepare(channel.id, "bot", channel);
   assert.deepEqual(prepared.messageIds, []);
-  assert.deepEqual(prepared.eventSnapshot.inputEventIds, []);
+  assert.deepEqual(prepared.observationSnapshot.inputObservationIds, []);
   const image = prepared.context.find((item) => item.imageInputs?.length);
   assert.match(image.content, /과거 내역/);
   assert.match(image.content, /편집 시점은 목격하지 않음/);

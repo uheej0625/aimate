@@ -1,4 +1,4 @@
-import { getRequiredChatPromptName } from "./promptConfig.js";
+import { getRequiredChatPromptName } from "../promptConfig.js";
 
 /**
  * Owns chat generation state transitions and persistence details.
@@ -20,14 +20,14 @@ export class ChatGenerationLifecycle {
 
   async recordInput(
     generationId,
-    { inputMessages, messageIds, eventSnapshot },
+    { inputMessages, messageIds, observationSnapshot },
   ) {
     return await this.generationRepository.recordInputWithMessages(
       generationId,
       {
         inputMessages,
         messageIds,
-        eventSnapshot,
+        observationSnapshot,
       },
     );
   }

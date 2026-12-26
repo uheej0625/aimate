@@ -13,6 +13,5 @@ export default {
     },
     additionalProperties: false,
   }),
-  execute: (input, context) =>
-    context.participantService.listMembers(input, context),
+  execute: (input, context) => context.listMembers(input),
 };

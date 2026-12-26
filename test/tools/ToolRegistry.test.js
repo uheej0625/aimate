@@ -1,3 +1,4 @@
+import { ToolExecutionContextFactory } from "../../src/tools/ToolExecutionContextFactory.js";
 import test from "node:test";
 import assert from "node:assert";
 import { jsonSchema } from "ai";
@@ -75,7 +76,7 @@ test("ToolRegistry creates AI SDK toolsets with runtime context", async () => {
 
   assert.deepStrictEqual(output, { value: "hi", platform: "cli" });
   assert.strictEqual(received.context.toolCallId, "call-1");
-  assert.strictEqual(received.context.imageGenerator.id, "image-generator");
+  assert.equal(received.context.imageGenerator, undefined);
   assert.ok(received.context.abortSignal);
   assert.ok(!Object.hasOwn(received.context, "ai"));
 });
@@ -142,7 +143,7 @@ test("message action definitions require the target channel capabilities", async
   const received = [];
   const tools = registry.createToolSet("discord", {
     channelPort: { reply() {}, react() {} },
-    messageActionService: {
+    forTool: () => ({
       reply: async (input) => {
         received.push(input);
         return { success: true };
@@ -151,7 +152,7 @@ test("message action definitions require the target channel capabilities", async
         received.push(input);
         return { success: true };
       },
-    },
+    }),
   });
   await tools.reply.execute({ targetMessageNo: 11, text: "hello" });
   await tools.react.execute({ targetMessageNo: 11, emoji: "😴" });
@@ -173,13 +174,15 @@ test("tools select connected targets and capabilities independently of the input
     client: { user: { setStatus: (value) => changed.push(value) } },
     canUseTool: () => allowed,
   };
-  const context = {
+  const connections = new Map([["discord", connection]]);
+  const context = new ToolExecutionContextFactory({
+    configManager: { get: () => "fixture" },
+    connections,
+  }).create({
     platform: "test",
-    connections: new Map([["discord", connection]]),
     channelPort: { reply() {} },
-    messageActionService: { reply: async () => ({ success: true }) },
     delivery: { canDeliver: async () => true },
-  };
+  });
   const tools = registry.createToolSet("test", context);
   assert.ok(tools.set_discord_status);
   assert.ok(tools.reply);
@@ -193,8 +196,7 @@ test("tools select connected targets and capabilities independently of the input
   );
   assert.deepEqual(changed, ["idle"]);
   assert.equal(
-    registry.createToolSet("test", { ...context, connections: new Map() })
-      .set_discord_status,
+    registry.createToolSet("test", {}).set_discord_status,
     undefined,
   );
 });

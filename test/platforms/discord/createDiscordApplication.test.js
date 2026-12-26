@@ -31,7 +31,8 @@ test("Discord connection gates events until identity preparation and activation"
   const app = {
     pendingWork: new Set(),
     eventBus: new EventBus(),
-    conversationBuffer: { buffers: new Map() },
+    conversationBuffer: { waiting: () => [] },
+    async stopDisabledConversations() {},
     botAccountService: {
       async initBotAccount(account) {
         assert.equal(account.platformId, "bot");
@@ -43,7 +44,6 @@ test("Discord connection gates events until identity preparation and activation"
         received++;
         return { changed: false };
       },
-      async stopDisabledConversations() {},
     },
   };
   await connection.attach(app);

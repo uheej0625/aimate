@@ -34,9 +34,12 @@ const storedResponse = (text) =>
       messages: [{ role: "assistant", content: [{ type: "text", text }] }],
     },
   });
-const inputSnapshot = (events) =>
+const inputSnapshot = (observations) =>
   JSON.stringify({
-    eventSnapshot: { events, inputEventIds: events.map((event) => event.id) },
+    observationSnapshot: {
+      observations,
+      inputObservationIds: observations.map((event) => event.id),
+    },
   });
 const observed = (id, content) => ({
   id,
@@ -51,7 +54,15 @@ function harness() {
   const sent = [];
   const edited = [];
   const bus = new EventBus();
-  const conversationBuffer = { buffers: new Map() };
+  const conversationBuffer = {
+    buffers: new Map(),
+    waiting() {
+      return Array.from(this.buffers, ([key, { turnId }]) => {
+        const [platform, platformChannelId] = JSON.parse(key);
+        return { platform, platformChannelId, waitingId: turnId };
+      });
+    },
+  };
   const subscriptions = new Map();
   const repository = {
     configure: ({ guildId, channelId, enabled }) => {
@@ -61,7 +72,7 @@ function harness() {
     },
     destinations: async () => [...subscriptions.values()],
     sourceChannel: async () => source,
-    pendingEvents: async () => records.pending,
+    pendingObservations: async () => records.pending,
     generation: async (id, guildId) =>
       records.generations.find(
         (record) =>
@@ -328,20 +339,18 @@ test("incoming messages accumulate in one waiting card across buffer turns and b
 test("decision cursor entries do not leave phantom waiting cards after ignore", async (t) => {
   const h = harness();
   t.after(() => h.service.close());
-  h.conversationBuffer.mode = "decision";
   const key = JSON.stringify(["discord", "conversation"]);
-  const entry = { revision: 1, dirty: true, running: false };
+  const entry = { turnId: "decision1" };
   h.conversationBuffer.buffers.set(key, entry);
   h.records.pending = [observed(1, "사람끼리 대화")];
   await h.service.refresh();
   assert.equal(h.sent.length, 1);
-  entry.dirty = false;
+  h.conversationBuffer.buffers.delete(key);
   await h.service.refresh();
   assert.match(h.edited.at(-1).payload.embeds[0].data.title, /취소/);
   await h.service.refresh();
   assert.equal(h.sent.length, 1);
-  entry.revision++;
-  entry.dirty = true;
+  h.conversationBuffer.buffers.set(key, { turnId: "decision2" });
   await h.service.refresh();
   assert.equal(h.sent.length, 2);
 });
@@ -363,8 +372,8 @@ test("request observations keep message numbers and chronological edits and dele
     channelMessageNo: 41,
     kind: "DELETE",
   };
-  const events = [deletion, second, edit, first];
-  const input = inputSnapshot(events);
+  const observations = [deletion, second, edit, first];
+  const input = inputSnapshot(observations);
   const record = { ...generation, input };
   const request = buildLogEmbed(record, source).data.fields.find(
     (item) => item.name === "요청",
@@ -385,7 +394,7 @@ test("request observations keep message numbers and chronological edits and dele
     "Log formatting must not rewrite the stored model input",
   );
   assert.equal(
-    events[0],
+    observations[0],
     deletion,
     "Sorting the view must not reorder the snapshot",
   );
@@ -393,7 +402,10 @@ test("request observations keep message numbers and chronological edits and dele
     {
       ...record,
       input: JSON.stringify({
-        eventSnapshot: { events, inputEventIds: [edit.id, deletion.id] },
+        observationSnapshot: {
+          observations,
+          inputObservationIds: [edit.id, deletion.id],
+        },
       }),
     },
     source,
@@ -744,7 +756,7 @@ test("Decision logs distinguish a completed API call from discarded application"
     type: "DECISION",
     status: "COMPLETED",
     prompt: "minimal",
-    input: JSON.stringify({ state: { messages: [] }, throughEventId: 5 }),
+    input: JSON.stringify({ state: { messages: [] }, throughObservationId: 5 }),
     output: JSON.stringify({
       action: "respond",
       probabilities: { respond: 0.95 },

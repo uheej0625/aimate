@@ -16,8 +16,8 @@ export default {
     required: ["status"],
     additionalProperties: false,
   }),
-  execute: async (args, { platformClient: client }) => {
-    if (!client?.user) {
+  execute: async (args, { setStatus }) => {
+    if (!setStatus) {
       return { error: "Discord 클라이언트를 찾을 수 없습니다." };
     }
     if (
@@ -27,7 +27,7 @@ export default {
     ) {
       return { error: "유효한 status를 지정하세요." };
     }
-    client.user.setStatus(args.status);
+    await setStatus(args.status);
     return { success: true, status: args.status };
   },
 };
